@@ -21,13 +21,19 @@ import datetime
 import json
 import math
 import os
+import re
+import shutil
+import subprocess
 import sys
+import threading
+import urllib.error
+import urllib.request
 import uuid
 import tkinter as tk
 from tkinter import colorchooser, font as tkfont
 from tkinter import messagebox
 
-VERSION = "1.2.0"
+VERSION = "1.3.0"
 APP_NAME = "每日计划"
 MUTEX_NAME = "Local\\DailyPlanWidget.v1"
 WEEKDAYS = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"]
@@ -243,9 +249,11 @@ def data_path() -> str:
 def claim_single_instance() -> bool:
     """已有实例时把它叫到前面并返回 False；否则返回 True。"""
     try:
+        global _MUTEX_HANDLE
         kernel32 = ctypes.windll.kernel32
         user32 = ctypes.windll.user32
         handle = kernel32.CreateMutexW(None, False, MUTEX_NAME)
+        _MUTEX_HANDLE = handle or None
         already = (handle == 0) or (kernel32.GetLastError() == 183)
         if not already:
             return True
@@ -268,6 +276,113 @@ def today_key() -> str:
 
 
 # --------------------------------------------------------------------------
+# 检查更新（只下载 exe 本体，约 2MB）
+# --------------------------------------------------------------------------
+UPDATE_REPO = "wyg0309/daily-plan-widget"
+UPDATE_API = "https://api.github.com/repos/%s/releases/latest" % UPDATE_REPO
+UPDATE_PAGE = "https://github.com/%s/releases/latest" % UPDATE_REPO
+UPDATE_UA = "daily-plan-widget-updater"
+
+_MUTEX_HANDLE = None
+
+
+def release_single_instance() -> None:
+    """更新前主动释放互斥体，否则新进程会以为已有实例在跑而直接退出。"""
+    global _MUTEX_HANDLE
+    if _MUTEX_HANDLE:
+        try:
+            ctypes.windll.kernel32.CloseHandle(_MUTEX_HANDLE)
+        except Exception:
+            pass
+        _MUTEX_HANDLE = None
+
+
+def version_tuple(text) -> tuple:
+    parts = re.findall(r"\d+", str(text))
+    if not parts:
+        return (0,)
+    return tuple(int(p) for p in parts[:3])
+
+
+def is_frozen() -> bool:
+    return bool(getattr(sys, "frozen", False))
+
+
+def fetch_latest_release(timeout: int = 10) -> dict:
+    """读 GitHub 上最新 Release，返回 {"version","exe_url","page"}。"""
+    url = os.environ.get("DAILYPLAN_UPDATE_URL") or UPDATE_API
+    request = urllib.request.Request(url, headers={
+        "User-Agent": UPDATE_UA,
+        "Accept": "application/vnd.github+json",
+    })
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        data = json.loads(response.read().decode("utf-8-sig"))
+
+    tag = data.get("tag_name") or data.get("tag") or ""
+    exe_url = ""
+    for asset in data.get("assets") or []:
+        name = str(asset.get("name", ""))
+        if name.lower().endswith(".exe"):
+            exe_url = asset.get("browser_download_url") or asset.get("url") or ""
+            break
+    return {
+        "version": str(tag).lstrip("vV"),
+        "exe_url": exe_url,
+        "page": data.get("html_url") or UPDATE_PAGE,
+    }
+
+
+def download_file(url: str, dest: str, timeout: int = 120) -> str:
+    request = urllib.request.Request(url, headers={"User-Agent": UPDATE_UA})
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        with open(dest, "wb") as f:
+            shutil.copyfileobj(response, f)
+    return dest
+
+
+def swap_running_exe(new_exe: str) -> str:
+    """把正在运行的 exe 换成新版本。
+
+    Windows 不允许覆盖运行中的 exe，但允许重命名——所以先把旧的改名，
+    再把新文件放到原位；失败就回滚，保证不会两头空。
+    """
+    exe = sys.executable
+    old = exe + ".old"
+    try:
+        if os.path.exists(old):
+            os.remove(old)
+    except OSError:
+        pass
+    os.rename(exe, old)
+    try:
+        os.replace(new_exe, exe)
+    except Exception:
+        try:
+            os.rename(old, exe)
+        except Exception:
+            pass
+        raise
+    return exe
+
+
+def cleanup_update_leftovers() -> None:
+    """启动时清掉上次更新留下的 .old / .part 文件。"""
+    if not is_frozen():
+        return
+    try:
+        folder = os.path.dirname(sys.executable)
+        for name in os.listdir(folder):
+            if name.endswith(".exe.old") or name.endswith(".exe.part") \
+                    or name.endswith(".update.exe"):
+                try:
+                    os.remove(os.path.join(folder, name))
+                except OSError:
+                    pass
+    except Exception:
+        pass
+
+
+# --------------------------------------------------------------------------
 # 存档
 # --------------------------------------------------------------------------
 class Store:
@@ -283,6 +398,7 @@ class Store:
             "dock": "right",
             "pill_y": None,
             "pill_style": "A",
+            "auto_check": False,
         }
         self._load()
 
@@ -506,6 +622,10 @@ class DailyPlanApp:
         self._last_width = 0
         self._indicator = None
         self._hover_row = None
+        self._update_thread = None
+        self._update_info = None
+        self._update_error = ""
+        self._update_state = "idle"
 
         self.scale = max(1.0, root.winfo_fpixels("1i") / 96.0)
         self.sampled = None
@@ -521,6 +641,8 @@ class DailyPlanApp:
         self.root.bind("<Configure>", self._on_root_configure)
         self.root.bind_all("<MouseWheel>", self._on_wheel)
         self.root.after(18000, self._tick)
+        if self.store.ui.get("auto_check"):
+            self.root.after(3500, lambda: self.start_update_check(False))
 
     # -- 颜色 -----------------------------------------------------------
     def _effective_bg(self) -> str:
@@ -663,6 +785,21 @@ class DailyPlanApp:
                                      highlightthickness=0, bd=0)
         self.prog_canvas.pack(side="top", fill="x", padx=self.px(14))
         self.prog_canvas.bind("<Configure>", lambda e: self._draw_progress())
+
+        # 更新提示条
+        self.update_bar = tk.Frame(self.body, bg=t.soft)
+        self.update_lbl = tk.Label(self.update_bar, text="", bg=t.soft, fg=t.accent,
+                                   font=self.f_small, anchor="w")
+        self.update_lbl.pack(side="left", padx=(self.px(10), self.px(4)), pady=self.px(5))
+        self.update_go = tk.Label(self.update_bar, text="立即更新", bg=t.accent_fill,
+                                  fg=t.on_accent, font=self.f_small, cursor="hand2",
+                                  padx=self.px(8), pady=self.px(1))
+        self.update_go.pack(side="right", padx=(0, self.px(8)), pady=self.px(4))
+        self.update_go.bind("<Button-1>", lambda e: self.start_update())
+        self.update_close = tk.Label(self.update_bar, text="\u2715", bg=t.soft, fg=t.sub,
+                                     font=self.f_small, cursor="hand2")
+        self.update_close.pack(side="right", padx=(0, self.px(6)))
+        self.update_close.bind("<Button-1>", lambda e: self.dismiss_update())
 
         # 底部输入框（先于列表 pack，窗口变小时列表先收缩）
         self.footer = tk.Frame(self.body, bg=t.bg)
@@ -1488,6 +1625,146 @@ class DailyPlanApp:
         self.store.save()
         self.carry_bar.pack_forget()
 
+    # -- 检查更新 -------------------------------------------------------
+    def _update_status_text(self) -> str:
+        if self._update_state == "available" and self._update_info:
+            return "发现新版本 v%s" % self._update_info.get("version", "")
+        if self._update_state == "latest":
+            return "已是最新版本"
+        if self._update_state == "error":
+            return self._update_error or "检查失败"
+        if self._update_state == "downloading":
+            return "正在下载新版本…"
+        return "可以手动检查是否有新版本"
+
+    def _set_update_status(self, text: str) -> None:
+        self._update_error = text if self._update_state == "error" else self._update_error
+        label = getattr(self, "update_status", None)
+        if label is not None:
+            try:
+                if label.winfo_exists():
+                    label.configure(text=text)
+            except Exception:
+                pass
+
+    def _show_update_bar(self, text: str) -> None:
+        if not hasattr(self, "update_bar") or not self.update_bar.winfo_exists():
+            return
+        if self.collapsed:
+            self._draw_pill()
+            return
+        self.update_lbl.configure(text=text)
+        carry = getattr(self, "carry_bar", None)
+        before = carry if (carry is not None and carry.winfo_ismapped()) else self.list_wrap
+        self.update_bar.pack(side="top", fill="x", padx=self.px(12),
+                             pady=(self.px(6), 0), before=before)
+
+    def dismiss_update(self) -> None:
+        if hasattr(self, "update_bar") and self.update_bar.winfo_exists():
+            self.update_bar.pack_forget()
+
+    def start_update_check(self, manual: bool = True) -> None:
+        if self._update_thread and self._update_thread.is_alive():
+            return
+        self._set_update_status("正在检查…")
+        self._update_thread = threading.Thread(target=self._update_worker,
+                                               args=(manual,), daemon=True)
+        self._update_thread.start()
+
+    def _update_worker(self, manual: bool) -> None:
+        try:
+            info = fetch_latest_release()
+        except Exception as error:
+            self.root.after(0, lambda: self._on_update_result(None, str(error), manual))
+            return
+        self.root.after(0, lambda: self._on_update_result(info, "", manual))
+
+    def _on_update_result(self, info, error, manual) -> None:
+        if error or not info:
+            self._update_state = "error"
+            self._update_error = str(error)[:80]
+            self._set_update_status("检查失败：网络不通或被拦截")
+            log("update check failed: %s" % error)
+            return
+        latest = info.get("version") or ""
+        self._update_info = info
+        if version_tuple(latest) > version_tuple(VERSION):
+            self._update_state = "available"
+            self._set_update_status("发现新版本 v%s" % latest)
+            self._show_update_bar("发现新版本 v%s" % latest)
+            log("update available: %s" % latest)
+        else:
+            self._update_state = "latest"
+            self._update_error = ""
+            self._set_update_status("已是最新版本（v%s）" % VERSION)
+            self.dismiss_update()
+
+    def start_update(self) -> None:
+        info = self._update_info or {}
+        if not is_frozen() or not info.get("exe_url"):
+            self._open_url(info.get("page") or UPDATE_PAGE)
+            self._set_update_status("已打开下载页面")
+            return
+        if self._update_thread and self._update_thread.is_alive():
+            return
+        self._update_state = "downloading"
+        self._set_update_status("正在下载新版本…")
+        try:
+            if self.update_go.winfo_exists():
+                self.update_go.configure(text="下载中…")
+        except Exception:
+            pass
+        self._update_thread = threading.Thread(target=self._download_worker,
+                                               args=(info["exe_url"],), daemon=True)
+        self._update_thread.start()
+
+    def _download_worker(self, url: str) -> None:
+        dest = os.path.join(os.path.dirname(sys.executable), "每日计划.update.exe")
+        try:
+            download_file(url, dest)
+        except Exception as error:
+            self.root.after(0, lambda: self._on_update_failed(str(error)))
+            return
+        self.root.after(0, lambda: self._on_downloaded(dest))
+
+    def _on_update_failed(self, message: str) -> None:
+        self._update_state = "error"
+        self._update_error = message[:80]
+        try:
+            if self.update_go.winfo_exists():
+                self.update_go.configure(text="立即更新")
+        except Exception:
+            pass
+        self._set_update_status("下载失败，可去 Releases 手动下载")
+        self._show_update_bar("下载失败，可去 Releases 手动下载")
+        log("update download failed: %s" % message)
+
+    def _on_downloaded(self, path: str) -> None:
+        try:
+            exe = swap_running_exe(path)
+        except Exception as error:
+            self._on_update_failed("替换失败：%s" % error)
+            return
+        log("update swapped, restarting")
+        release_single_instance()
+        try:
+            subprocess.Popen([exe], close_fds=True)
+        except Exception:
+            pass
+        self.close()
+
+    def _open_url(self, url: str) -> None:
+        try:
+            os.startfile(url)
+        except Exception:
+            pass
+
+    def toggle_auto_check(self) -> None:
+        self.store.ui["auto_check"] = not bool(self.store.ui.get("auto_check"))
+        self._schedule_save()
+        if self.settings_open:
+            self.open_settings()
+
     # -- 输入框 ---------------------------------------------------------
     def _sync_hint(self) -> None:
         if not hasattr(self, "hint") or not self.hint.winfo_exists():
@@ -1596,6 +1873,31 @@ class DailyPlanApp:
             chip.pack(side="left", padx=(0, self.px(6)))
             chip.bind("<Button-1>", lambda e, k=key: self.set_pill_style(k))
 
+        # 版本与更新
+        tk.Label(body, text="版本与更新", bg=t.bg, fg=t.sub, font=self.f_small,
+                 anchor="w").pack(side="top", anchor="w", pady=(self.px(10), self.px(4)))
+        ver_row = tk.Frame(body, bg=t.bg)
+        ver_row.pack(side="top", fill="x")
+        tk.Label(ver_row, text="当前版本 v" + VERSION, bg=t.bg, fg=t.fg,
+                 font=self.f_small).pack(side="left")
+        check_btn = tk.Label(ver_row, text="检查更新", bg=t.field, fg=t.accent,
+                             font=self.f_tiny, cursor="hand2",
+                             padx=self.px(10), pady=self.px(3))
+        check_btn.pack(side="right")
+        check_btn.bind("<Button-1>", lambda e: self.start_update_check(True))
+        check_btn.bind("<Enter>", lambda e: check_btn.configure(bg=t.hover))
+        check_btn.bind("<Leave>", lambda e: check_btn.configure(bg=t.field))
+
+        self.update_status = tk.Label(body, text=self._update_status_text(), bg=t.bg,
+                                      fg=mix(t.bg, t.fg, 0.34), font=self.f_tiny, anchor="w")
+        self.update_status.pack(side="top", anchor="w", pady=(self.px(2), 0))
+
+        auto_on = bool(self.store.ui.get("auto_check"))
+        auto = tk.Label(body, text=("%s 启动时检查更新（需要联网）" % ("[✓]" if auto_on else "[  ]")),
+                        bg=t.bg, fg=t.sub, font=self.f_tiny, anchor="w", cursor="hand2")
+        auto.pack(side="top", anchor="w", pady=(self.px(3), 0))
+        auto.bind("<Button-1>", lambda e: self.toggle_auto_check())
+
         # 置顶
         self.topmost_btn = tk.Label(body, text="窗口置顶：%s" % ("开" if self.topmost else "关"),
                                     bg=t.field, fg=t.fg, font=self.f_small, anchor="w",
@@ -1664,6 +1966,7 @@ class DailyPlanApp:
         self.alpha_value = None
         self.alpha_slider = None
         self.topmost_btn = None
+        self.update_status = None
 
     # -- 滚动 -----------------------------------------------------------
     def _on_wheel(self, event) -> None:
@@ -1725,11 +2028,40 @@ def probe() -> None:
     print("probe done")
 
 
+def headless_update_check() -> None:
+    """`每日计划.exe --check-update`：不开窗口，检查并自动更新。"""
+    cleanup_update_leftovers()
+    log("headless update check")
+    try:
+        info = fetch_latest_release()
+    except Exception as error:
+        print("check failed: %s" % error)
+        return
+    latest = info.get("version") or ""
+    print("local=%s latest=%s" % (VERSION, latest))
+    if version_tuple(latest) <= version_tuple(VERSION):
+        print("already latest")
+        return
+    if not is_frozen():
+        print("source mode, open page:", info.get("page"))
+        return
+    url = info.get("exe_url") or ""
+    if not url:
+        print("no exe asset")
+        return
+    dest = os.path.join(os.path.dirname(sys.executable), "每日计划.update.exe")
+    download_file(url, dest)
+    exe = swap_running_exe(dest)
+    print("updated to %s -> %s" % (latest, exe))
+    subprocess.Popen([exe], close_fds=True)
+
+
 def main() -> None:
     log("--- start %s ---" % VERSION)
     enable_dpi_awareness()
     if not claim_single_instance():
         return
+    cleanup_update_leftovers()
     root = tk.Tk()
     root.title(APP_NAME)
     DailyPlanApp(root)
@@ -1742,6 +2074,8 @@ if __name__ == "__main__":
     try:
         if "--probe" in sys.argv:
             probe()
+        elif "--check-update" in sys.argv:
+            headless_update_check()
         else:
             main()
     except BaseException:
