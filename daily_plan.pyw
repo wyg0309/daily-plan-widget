@@ -33,7 +33,7 @@ import tkinter as tk
 from tkinter import colorchooser, font as tkfont
 from tkinter import messagebox
 
-VERSION = "1.3.0"
+VERSION = "1.4.0"
 APP_NAME = "每日计划"
 MUTEX_NAME = "Local\\DailyPlanWidget.v1"
 WEEKDAYS = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"]
@@ -54,8 +54,7 @@ PRESETS = [
     ("墨黑", "#141517"),
 ]
 
-PILL_STYLES = [("A", "竖条"), ("B", "方卡"), ("C", "横条")]
-PILL_SIZES = {"A": (42, 140), "B": (70, 70), "C": (116, 42)}
+PILL_SIZE = (70, 70)             # 收起后的小方卡尺寸
 
 MIN_W, MIN_H = 250, 210
 MIN_ALPHA, MAX_ALPHA = 0.30, 1.0
@@ -397,7 +396,6 @@ class Store:
             "topmost": True,
             "dock": "right",
             "pill_y": None,
-            "pill_style": "A",
             "auto_check": False,
         }
         self._load()
@@ -434,8 +432,6 @@ class Store:
             self.ui.update({k: v for k, v in ui.items() if k in self.ui})
         if not is_hex_color(str(self.ui.get("bg"))) or str(self.ui.get("bg")).lower() == KEY_COLOR:
             self.ui["bg"] = "#ffffff"
-        if self.ui.get("pill_style") not in PILL_SIZES:
-            self.ui["pill_style"] = "A"
         try:
             self.ui["alpha"] = max(MIN_ALPHA, min(MAX_ALPHA, float(self.ui.get("alpha", 1.0))))
         except Exception:
@@ -607,7 +603,6 @@ class DailyPlanApp:
         self.day = today_key()
         self.collapsed = bool(self.store.ui.get("collapsed"))
         self.topmost = bool(self.store.ui.get("topmost", True))
-        self.pill_style = self.store.ui.get("pill_style", "A")
         self.settings_open = False
 
         self._rows: list[TaskRow] = []
@@ -622,6 +617,8 @@ class DailyPlanApp:
         self._last_width = 0
         self._indicator = None
         self._hover_row = None
+        self._icon_redrawers = {}
+        self._tip = None
         self._update_thread = None
         self._update_info = None
         self._update_error = ""
@@ -743,23 +740,26 @@ class DailyPlanApp:
         self.header = tk.Frame(self.shell, bg=t.bg)
         self.header.pack(side="top", fill="x")
 
-        head_left = tk.Frame(self.header, bg=t.bg)
-        head_left.pack(side="left", fill="x", expand=True, padx=(self.px(8), 0),
-                       pady=(self.px(6), self.px(4)))
-        self.title_lbl = tk.Label(head_left, text=APP_NAME, bg=t.bg, fg=t.fg,
+        # 第一行：标题 + 图标按钮（同一行，自动垂直居中）
+        head_row = tk.Frame(self.header, bg=t.bg)
+        head_row.pack(side="top", fill="x", padx=(self.px(10), self.px(6)),
+                      pady=(self.px(8), 0))
+        self.title_lbl = tk.Label(head_row, text=APP_NAME, bg=t.bg, fg=t.fg,
                                   font=self.f_title, anchor="w")
-        self.title_lbl.pack(side="top", anchor="w")
-        self.date_lbl = tk.Label(head_left, text="", bg=t.bg, fg=t.sub,
+        self.title_lbl.pack(side="left")
+
+        self.btn_fold = self._icon_button(head_row, "collapse",
+                                          lambda: self.set_collapsed(True), "收起")
+        self.btn_pin = self._icon_button(head_row, "pin", self.toggle_topmost, "置顶")
+        self.btn_settings = self._icon_button(head_row, "settings", self.open_settings, "设置")
+
+        # 第二行：日期
+        self.date_lbl = tk.Label(self.header, text="", bg=t.bg, fg=t.sub,
                                  font=self.f_date, anchor="w")
-        self.date_lbl.pack(side="top", anchor="w", pady=(self.px(1), 0))
+        self.date_lbl.pack(side="top", anchor="w", padx=self.px(10),
+                           pady=(self.px(2), self.px(7)))
 
-        head_right = tk.Frame(self.header, bg=t.bg)
-        head_right.pack(side="right", padx=(0, self.px(4)), pady=(self.px(6), 0))
-        self.btn_settings = self._header_button(head_right, "设置", self.open_settings)
-        self.btn_pin = self._header_button(head_right, "置顶", self.toggle_topmost)
-        self.btn_fold = self._header_button(head_right, "收起", lambda: self.set_collapsed(True))
-
-        for widget in (self.header, head_left, self.title_lbl, self.date_lbl):
+        for widget in (self.header, head_row, self.title_lbl, self.date_lbl):
             widget.bind("<Button-1>", self._drag_press)
             widget.bind("<B1-Motion>", self._drag_motion)
             widget.bind("<ButtonRelease-1>", self._drag_release)
@@ -803,7 +803,8 @@ class DailyPlanApp:
 
         # 底部输入框（先于列表 pack，窗口变小时列表先收缩）
         self.footer = tk.Frame(self.body, bg=t.bg)
-        self.footer.pack(side="bottom", fill="x", padx=self.px(12), pady=self.px(10))
+        self.footer.pack(side="bottom", fill="x", padx=(self.px(12), self.px(20)),
+                         pady=self.px(10))
 
         self.field = tk.Frame(self.footer, bg=t.field)
         self.field.pack(side="left", fill="x", expand=True)
@@ -857,8 +858,15 @@ class DailyPlanApp:
         self.inner.bind("<Configure>", self._on_inner_configure)
 
         # 缩放手柄
-        self.grip = tk.Label(self.shell, text="\u25e2", bg=t.bg, fg=t.line,
-                             font=self.f_small, cursor="size_nw_se")
+        # 缩放手柄（放在右下角留白处，不压住输入框）
+        size = self.px(14)
+        self.grip = tk.Canvas(self.shell, width=size, height=size, bg=t.bg,
+                              highlightthickness=0, bd=0, cursor="size_nw_se")
+        tick = max(1, self.px(1.2))
+        self.grip.create_line(size * 0.86, size * 0.34, size * 0.34, size * 0.86,
+                              fill=t.line, width=tick, capstyle="round")
+        self.grip.create_line(size * 0.86, size * 0.62, size * 0.62, size * 0.86,
+                              fill=t.line, width=tick, capstyle="round")
         self.grip.bind("<Button-1>", self._resize_press)
         self.grip.bind("<B1-Motion>", self._resize_motion)
         self.grip.bind("<ButtonRelease-1>", self._resize_release)
@@ -866,15 +874,90 @@ class DailyPlanApp:
         self.header.bind("<Button-3>", self._list_menu)
         self._draw_background()
 
-    def _header_button(self, parent: tk.Frame, text: str, command) -> tk.Label:
+    def _icon_button(self, parent: tk.Frame, kind: str, command, tip: str) -> tk.Canvas:
+        """同一套线条风格的图标按钮（设置 / 置顶 / 收起）。"""
         t = self.t
-        btn = tk.Label(parent, text=text, bg=t.bg, fg=t.sub, font=self.f_btn,
-                       cursor="hand2", padx=self.px(7), pady=self.px(2))
-        btn.pack(side="left", padx=(self.px(2), 0))
-        btn.bind("<Button-1>", lambda e: command())
-        btn.bind("<Enter>", lambda e: btn.configure(bg=t.hover, fg=t.fg))
-        btn.bind("<Leave>", lambda e: btn.configure(bg=t.bg))
-        return btn
+        size = self.px(22)
+        canvas = tk.Canvas(parent, width=size, height=size, bg=t.bg, highlightthickness=0,
+                           bd=0, cursor="hand2")
+        canvas.pack(side="right", padx=(self.px(7), 0))
+        state = {"hover": False}
+
+        def redraw():
+            canvas.delete("all")
+            color = t.sub
+            if kind == "pin" and self.topmost:
+                color = t.accent
+            elif state["hover"]:
+                color = t.fg
+            self._draw_icon(canvas, kind, color, size)
+
+        def enter(_e=None):
+            state["hover"] = True
+            redraw()
+            self._show_tip(canvas, tip)
+
+        def leave(_e=None):
+            state["hover"] = False
+            redraw()
+            self._hide_tip()
+
+        canvas.bind("<Button-1>", lambda e: (self._hide_tip(), command()))
+        canvas.bind("<Enter>", enter)
+        canvas.bind("<Leave>", leave)
+        self._icon_redrawers[kind] = redraw
+        redraw()
+        return canvas
+
+    def _draw_icon(self, canvas: tk.Canvas, kind: str, color: str, size: int) -> None:
+        width = max(1, self.px(1.5))
+        s = float(size)
+        if kind == "settings":
+            for index, offset in enumerate((0.32, 0.68, 0.44)):
+                y = s * (0.30 + index * 0.20)
+                canvas.create_line(s * 0.18, y, s * 0.82, y, fill=color,
+                                   width=width, capstyle="round")
+                x = s * (0.25 + offset * 0.5)
+                radius = s * 0.085
+                canvas.create_oval(x - radius, y - radius, x + radius, y + radius,
+                                   fill=self.t.bg, outline=color, width=width)
+        elif kind == "pin":
+            canvas.create_line(s * 0.24, s * 0.24, s * 0.76, s * 0.24,
+                               fill=color, width=width, capstyle="round")
+            canvas.create_line(s * 0.50, s * 0.80, s * 0.50, s * 0.40,
+                               fill=color, width=width, capstyle="round")
+            canvas.create_line(s * 0.34, s * 0.55, s * 0.50, s * 0.38, s * 0.66, s * 0.55,
+                               fill=color, width=width, capstyle="round", joinstyle="round")
+        else:
+            canvas.create_line(s * 0.28, s * 0.62, s * 0.50, s * 0.40, s * 0.72, s * 0.62,
+                               fill=color, width=width, capstyle="round", joinstyle="round")
+
+    def _show_tip(self, widget, text: str) -> None:
+        self._hide_tip()
+        if not text:
+            return
+        try:
+            x = widget.winfo_rootx() + widget.winfo_width() // 2
+            y = widget.winfo_rooty() + widget.winfo_height() + self.px(5)
+            tip = tk.Toplevel(self.root)
+            tip.overrideredirect(True)
+            tip.configure(bg=self.t.line)
+            tk.Label(tip, text=text, bg=self.t.line, fg=self.t.fg, font=self.f_tiny,
+                     padx=self.px(7), pady=self.px(2)).pack()
+            tip.update_idletasks()
+            tip.geometry("+%d+%d" % (int(x - tip.winfo_width() / 2), int(y)))
+            self._tip = tip
+        except Exception:
+            self._tip = None
+
+    def _hide_tip(self) -> None:
+        tip = getattr(self, "_tip", None)
+        if tip is not None:
+            try:
+                tip.destroy()
+            except Exception:
+                pass
+            self._tip = None
 
     # -- 卡片背景 --------------------------------------------------------
     def _schedule_card(self) -> None:
@@ -908,8 +991,7 @@ class DailyPlanApp:
 
     # -- 收起卡片 --------------------------------------------------------
     def _pill_size(self) -> tuple[int, int]:
-        w, h = PILL_SIZES.get(self.pill_style, PILL_SIZES["A"])
-        return self.px(w), self.px(h)
+        return self.px(PILL_SIZE[0]), self.px(PILL_SIZE[1])
 
     def _draw_pill(self, width: int | None = None, height: int | None = None) -> None:
         if not self.collapsed or not hasattr(self, "bg_canvas"):
@@ -930,53 +1012,21 @@ class DailyPlanApp:
         ratio = (done / total) if total else 0.0
         text_progress = ("%d/%d" % (done, total)) if total else "—"
 
-        if self.pill_style == "B":
-            radius = self.px(16)
-        elif self.pill_style == "C":
-            radius = height / 2.0
-        else:
-            radius = self.px(14)
-        draw_card(canvas, 0, 0, width, height, radius, t.bg, t.line)
+        draw_card(canvas, 0, 0, width, height, self.px(16), t.bg, t.line)
 
         cx = width / 2.0
-        if self.pill_style == "A":
-            # 竖条：竖向「每日计划」，下方进度
-            canvas.create_text(cx, height * 0.36, text=APP_NAME, angle=90,
-                               fill=t.sub, font=self.f_pill)
-            canvas.create_text(cx, height * 0.76, text=text_progress, angle=90,
-                               fill=t.accent, font=self.f_pill)
-            top = height * 0.10
-            bottom = height * 0.90
-            bar_x = width - self.px(7)
-            canvas.create_line(bar_x, bottom, bar_x, top, width=max(1, self.px(3)),
-                               fill=t.line, capstyle="round")
-            if ratio > 0:
-                canvas.create_line(bar_x, bottom, bar_x, bottom - (bottom - top) * ratio,
-                                   width=max(1, self.px(3)), fill=t.accent_fill,
-                                   capstyle="round")
-        elif self.pill_style == "B":
-            # 方卡：大字进度 + 底部细进度条
-            canvas.create_text(cx, height * 0.44, text=text_progress, fill=t.fg,
-                               font=self.f_title)
-            canvas.create_text(cx, height * 0.68, text="今日", fill=t.sub, font=self.f_tiny)
-            pad = self.px(12)
-            y = height - self.px(11)
-            canvas.create_line(pad, y, width - pad, y, width=max(1, self.px(2)),
-                               fill=t.line, capstyle="round")
-            if ratio > 0:
-                canvas.create_line(pad, y, pad + (width - 2 * pad) * ratio, y,
-                                   width=max(1, self.px(2)), fill=t.accent_fill,
-                                   capstyle="round")
-        else:
-            # 横条：左边圆点 + 进度
-            dot_r = self.px(4)
-            canvas.create_oval(self.px(13), height / 2 - dot_r, self.px(13) + 2 * dot_r,
-                               height / 2 + dot_r, fill=t.accent_fill, outline="")
-            canvas.create_text(self.px(30), height / 2, text=text_progress, anchor="w",
-                               fill=t.fg, font=self.f_small)
-            canvas.create_text(width - self.px(12), height / 2,
-                               text=("%d%%" % round(ratio * 100)) if total else "",
-                               anchor="e", fill=t.sub, font=self.f_tiny)
+        # 方卡：大字进度 + 「今日」+ 底部细进度条
+        canvas.create_text(cx, height * 0.42, text=text_progress, fill=t.fg,
+                           font=self.f_title)
+        canvas.create_text(cx, height * 0.66, text="今日", fill=t.sub, font=self.f_tiny)
+        pad = self.px(12)
+        y = height - self.px(11)
+        canvas.create_line(pad, y, width - pad, y, width=max(1, self.px(2)),
+                           fill=t.line, capstyle="round")
+        if ratio > 0:
+            canvas.create_line(pad, y, pad + (width - 2 * pad) * ratio, y,
+                               width=max(1, self.px(2)), fill=t.accent_fill,
+                               capstyle="round")
 
     def _pill_press(self, event) -> None:
         if not self.collapsed:
@@ -1041,7 +1091,7 @@ class DailyPlanApp:
             self.header_line.pack(side="top", fill="x", padx=self.px(12))
             self.body.pack(side="top", fill="both", expand=True)
             self.grip.place(relx=1.0, rely=1.0, anchor="se",
-                            x=-self.px(3), y=-self.px(2))
+                            x=-self.px(2), y=-self.px(2))
             self._restore_geometry()
             self.root.update_idletasks()
             self._draw_background()
@@ -1155,17 +1205,6 @@ class DailyPlanApp:
         if float(self.store.ui.get("alpha", 1.0)) < 0.999:
             self.root.after(40, self._refresh_colors)
 
-    def set_pill_style(self, style: str) -> None:
-        if style not in PILL_SIZES or style == self.pill_style:
-            return
-        self.pill_style = style
-        self.store.ui["pill_style"] = style
-        self._schedule_save()
-        if self.collapsed:
-            self._apply_collapsed_view()
-        if self.settings_open:
-            self.open_settings()
-
     # -- 主题设置 --------------------------------------------------------
     def set_bg(self, color: str) -> None:
         if not is_hex_color(color):
@@ -1208,11 +1247,10 @@ class DailyPlanApp:
         self.root.attributes("-topmost", self.topmost)
         self.store.ui["topmost"] = self.topmost
         self._schedule_save()
-        button = getattr(self, "btn_pin", None)
-        if button is not None:
+        redraw = self._icon_redrawers.get("pin")
+        if redraw:
             try:
-                if button.winfo_exists():
-                    button.configure(fg=self.t.accent if self.topmost else self.t.sub)
+                redraw()
             except Exception:
                 pass
         if self.settings_open:
@@ -1227,8 +1265,12 @@ class DailyPlanApp:
         self.day = today_key()
         if hasattr(self, "date_lbl") and self.date_lbl.winfo_exists():
             self.date_lbl.configure(text=self._day_label())
-        if hasattr(self, "btn_pin") and self.btn_pin.winfo_exists():
-            self.btn_pin.configure(fg=self.t.accent if self.topmost else self.t.sub)
+        redraw = self._icon_redrawers.get("pin")
+        if redraw:
+            try:
+                redraw()
+            except Exception:
+                pass
         self.render()
         self._update_carry()
         self._draw_pill()
@@ -1865,20 +1907,6 @@ class DailyPlanApp:
         self.alpha_slider = AlphaSlider(body, t, self.px, self.store.ui["alpha"],
                                         self._on_alpha_slider, self._on_alpha_commit)
         self.alpha_slider.pack(side="top", fill="x", pady=(0, self.px(4)))
-
-        # 收起样式
-        tk.Label(body, text="收起时的样式", bg=t.bg, fg=t.sub, font=self.f_small,
-                 anchor="w").pack(side="top", anchor="w", pady=(self.px(10), self.px(4)))
-        styles = tk.Frame(body, bg=t.bg)
-        styles.pack(side="top", anchor="w")
-        for key, name in PILL_STYLES:
-            selected = key == self.pill_style
-            chip = tk.Label(styles, text=name, font=self.f_tiny, cursor="hand2",
-                            padx=self.px(10), pady=self.px(3),
-                            bg=t.accent_fill if selected else t.field,
-                            fg=t.on_accent if selected else t.sub)
-            chip.pack(side="left", padx=(0, self.px(6)))
-            chip.bind("<Button-1>", lambda e, k=key: self.set_pill_style(k))
 
         # 置顶
         self.topmost_btn = tk.Label(body, text="窗口置顶：%s" % ("开" if self.topmost else "关"),
