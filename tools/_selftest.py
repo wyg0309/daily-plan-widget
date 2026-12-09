@@ -174,19 +174,25 @@ def main():
               app.store.ui["bg"])
 
     def step_pills():
-        for style in ("A", "B", "C"):
-            app.set_pill_style(style)
-            app.set_collapsed(True)
-            root.update()
-            w, h = root.winfo_width(), root.winfo_height()
-            expect_w, expect_h = app._pill_size()
-            check("收起样式 %s 尺寸正确" % style,
-                  abs(w - expect_w) <= 2 and abs(h - expect_h) <= 2,
-                  "%s vs %s" % ((w, h), (expect_w, expect_h)))
-            shot(root, "pill-%s.png" % style.lower())
-            app.set_collapsed(False)
-            root.update()
+        app.set_collapsed(True)
+        root.update()
+        w, h = root.winfo_width(), root.winfo_height()
+        expect_w, expect_h = app._pill_size()
+        check("收起为方卡且尺寸正确",
+              abs(w - expect_w) <= 2 and abs(h - expect_h) <= 2,
+              "%s vs %s" % ((w, h), (expect_w, expect_h)))
+        shot(root, "pill.png")
+        app.set_collapsed(False)
+        root.update()
         check("展开后输入框回来", app.footer.winfo_ismapped())
+
+    def step_grip():
+        # 缩放手柄必须落在输入框右边之外，不能压住输入框
+        root.update()
+        grip_left = app.grip.winfo_rootx()
+        entry_right = app.entry.winfo_rootx() + app.entry.winfo_width()
+        check("缩放手柄不遮挡输入框", grip_left >= entry_right,
+              "grip=%s entry_right=%s" % (grip_left, entry_right))
 
     def step_shots():
         app.set_collapsed(False)
@@ -218,8 +224,9 @@ def main():
     root.after(2100, step_round)
     root.after(2500, step_theme)
     root.after(3100, step_pills)
-    root.after(3800, step_shots)
-    root.after(4300, finish)
+    root.after(3500, step_grip)
+    root.after(3900, step_shots)
+    root.after(4400, finish)
     root.mainloop()
 
 
