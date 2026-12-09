@@ -155,9 +155,37 @@ def upload_file(login: str, repo: str, rel: str, token: str, branch: str) -> str
     return action
 
 
-def make_release(login: str, repo: str, tag: str, asset: str | None, token: str) -> None:
+def upload_asset(login: str, repo: str, release: dict, path: str, name: str, token: str) -> None:
+    if not os.path.isfile(path):
+        print("跳过不存在的附件：%s" % path)
+        return
+    size_mb = os.path.getsize(path) / 1024.0 / 1024.0
+
+    for item in release.get("assets", []):
+        if item.get("name") == name:
+            call("DELETE", "%s/repos/%s/%s/releases/assets/%d" % (API, login, repo, item["id"]), token)
+            print("删除同名旧附件 %s" % name)
+
+    with open(path, "rb") as f:
+        raw = f.read()
+    url = "%s/repos/%s/%s/releases/%d/assets?name=%s" % (
+        UPLOADS, login, repo, release["id"], urllib.parse.quote(name))
+    print("上传附件 %s（%.1f MB）…" % (name, size_mb))
+    status, body = call("POST", url, token, raw=raw, content_type="application/octet-stream")
+    if status not in (200, 201):
+        die("上传附件失败（HTTP %s）：%s" % (status, body.get("message")))
+    print("  -> %s" % body.get("browser_download_url"))
+
+
+def make_release(login: str, repo: str, tag: str, zip_path: str | None,
+                 exe_path: str | None, token: str) -> None:
     print("\n创建 Release %s …" % tag)
-    notes = "每日计划桌面小挂件。下载下面的压缩包，解压后双击 %s 即可运行（不需要安装 Python）。" % "每日计划.exe"
+    notes = (
+        "每日计划桌面小挂件。\n\n"
+        "- **第一次用**：下载 `DailyPlan-%s-win64.zip`，解压整个文件夹，双击 `每日计划.exe`。\n"
+        "- **已经有旧版本**：挂件里「设置 → 检查更新」可以只下载程序本体（约 2MB），"
+        "或者下载 `DailyPlan-%s.exe` 直接替换旧的 exe 文件即可，计划数据不受影响。\n"
+    ) % (tag, tag)
     status, body = call("POST", "%s/repos/%s/%s/releases" % (API, login, repo), token, {
         "tag_name": tag,
         "name": "每日计划 " + tag,
@@ -175,27 +203,10 @@ def make_release(login: str, repo: str, tag: str, asset: str | None, token: str)
     release = body
     print("Release 页面：%s" % release["html_url"])
 
-    if not asset:
-        return
-    if not os.path.isfile(asset):
-        die("找不到要上传的附件：%s" % asset)
-    name = os.path.basename(asset)
-    size_mb = os.path.getsize(asset) / 1024.0 / 1024.0
-
-    for item in release.get("assets", []):
-        if item.get("name") == name:
-            call("DELETE", "%s/repos/%s/%s/releases/assets/%d" % (API, login, repo, item["id"]), token)
-            print("删除同名旧附件 %s" % name)
-
-    with open(asset, "rb") as f:
-        raw = f.read()
-    url = "%s/repos/%s/%s/releases/%d/assets?name=%s" % (
-        UPLOADS, login, repo, release["id"], urllib.parse.quote(name))
-    print("上传附件 %s（%.1f MB）…" % (name, size_mb))
-    status, body = call("POST", url, token, raw=raw, content_type="application/octet-stream")
-    if status not in (200, 201):
-        die("上传附件失败（HTTP %s）：%s" % (status, body.get("message")))
-    print("附件已上传：%s" % body.get("browser_download_url"))
+    if zip_path:
+        upload_asset(login, repo, release, zip_path, os.path.basename(zip_path), token)
+    if exe_path:
+        upload_asset(login, repo, release, exe_path, "DailyPlan-%s.exe" % tag, token)
 
 
 # --------------------------------------------------------------------------
@@ -207,6 +218,7 @@ def main() -> None:
     parser.add_argument("--branch", default="main")
     parser.add_argument("--release", metavar="TAG", help="同时创建 Release，例如 v1.0.0")
     parser.add_argument("--asset", help="Release 附件；默认自动找 dist/*.zip")
+    parser.add_argument("--exe", help="Release 里的独立 exe（更新用）；默认 dist/每日计划/每日计划.exe")
     parser.add_argument("--dry-run", action="store_true", help="只列出将上传的文件")
     args = parser.parse_args()
 
@@ -239,14 +251,23 @@ def main() -> None:
         print("  %s %s" % (action, rel))
 
     if args.release:
-        asset = args.asset
-        if not asset:
-            dist = os.path.join(ROOT, "dist")
+        dist = os.path.join(ROOT, "dist")
+        zip_path = args.asset
+        if not zip_path and os.path.isdir(dist):
             zips = sorted(
                 (os.path.join(dist, n) for n in os.listdir(dist) if n.lower().endswith(".zip")),
-                key=os.path.getmtime, reverse=True) if os.path.isdir(dist) else []
-            asset = zips[0] if zips else None
-        make_release(login, args.repo, args.release, asset, token)
+                key=os.path.getmtime, reverse=True)
+            zip_path = zips[0] if zips else None
+
+        exe_path = args.exe
+        if not exe_path and os.path.isdir(dist):
+            for candidate in (os.path.join(dist, "每日计划", "每日计划.exe"),
+                              os.path.join(dist, "DailyPlan", "DailyPlan.exe")):
+                if os.path.isfile(candidate):
+                    exe_path = candidate
+                    break
+
+        make_release(login, args.repo, args.release, zip_path, exe_path, token)
 
     print("\n完成：https://github.com/%s/%s" % (login, args.repo))
 
