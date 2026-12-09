@@ -1828,8 +1828,17 @@ class DailyPlanApp:
         back.bind("<Enter>", lambda e: back.configure(bg=t.hover))
         back.bind("<Leave>", lambda e: back.configure(bg=t.bg))
 
-        body = tk.Frame(frame, bg=t.bg)
-        body.pack(side="top", fill="both", expand=True, padx=self.px(14))
+        padded = tk.Frame(frame, bg=t.bg)
+        padded.pack(side="top", fill="both", expand=True, padx=self.px(14))
+        self.settings_canvas = tk.Canvas(padded, bg=t.bg, highlightthickness=0, bd=0,
+                                         yscrollincrement=self.px(20))
+        self.settings_canvas.pack(side="left", fill="both", expand=True)
+        body = tk.Frame(self.settings_canvas, bg=t.bg)
+        body_win = self.settings_canvas.create_window((0, 0), window=body, anchor="nw")
+        body.bind("<Configure>", lambda e: self.settings_canvas.configure(
+            scrollregion=self.settings_canvas.bbox("all")))
+        self.settings_canvas.bind("<Configure>", lambda e: self.settings_canvas.itemconfigure(
+            body_win, width=e.width))
 
         # 背景颜色
         tk.Label(body, text="背景颜色", bg=t.bg, fg=t.sub, font=self.f_small,
@@ -1855,9 +1864,7 @@ class DailyPlanApp:
 
         self.alpha_slider = AlphaSlider(body, t, self.px, self.store.ui["alpha"],
                                         self._on_alpha_slider, self._on_alpha_commit)
-        self.alpha_slider.pack(side="top", fill="x", pady=(0, self.px(2)))
-        tk.Label(body, text="文字始终保持清晰，只调卡片底色", bg=t.bg,
-                 fg=mix(t.bg, t.fg, 0.30), font=self.f_tiny, anchor="w").pack(side="top", anchor="w")
+        self.alpha_slider.pack(side="top", fill="x", pady=(0, self.px(4)))
 
         # 收起样式
         tk.Label(body, text="收起时的样式", bg=t.bg, fg=t.sub, font=self.f_small,
@@ -1872,6 +1879,13 @@ class DailyPlanApp:
                             fg=t.on_accent if selected else t.sub)
             chip.pack(side="left", padx=(0, self.px(6)))
             chip.bind("<Button-1>", lambda e, k=key: self.set_pill_style(k))
+
+        # 置顶
+        self.topmost_btn = tk.Label(body, text="窗口置顶：%s" % ("开" if self.topmost else "关"),
+                                    bg=t.field, fg=t.fg, font=self.f_small, anchor="w",
+                                    padx=self.px(10), pady=self.px(6), cursor="hand2")
+        self.topmost_btn.pack(side="top", fill="x", pady=(self.px(10), 0))
+        self.topmost_btn.bind("<Button-1>", lambda e: self.toggle_topmost())
 
         # 版本与更新
         tk.Label(body, text="版本与更新", bg=t.bg, fg=t.sub, font=self.f_small,
@@ -1897,13 +1911,6 @@ class DailyPlanApp:
                         bg=t.bg, fg=t.sub, font=self.f_tiny, anchor="w", cursor="hand2")
         auto.pack(side="top", anchor="w", pady=(self.px(3), 0))
         auto.bind("<Button-1>", lambda e: self.toggle_auto_check())
-
-        # 置顶
-        self.topmost_btn = tk.Label(body, text="窗口置顶：%s" % ("开" if self.topmost else "关"),
-                                    bg=t.field, fg=t.fg, font=self.f_small, anchor="w",
-                                    padx=self.px(10), pady=self.px(6), cursor="hand2")
-        self.topmost_btn.pack(side="top", fill="x", pady=(self.px(10), 0))
-        self.topmost_btn.bind("<Button-1>", lambda e: self.toggle_topmost())
 
         # 数据位置
         tk.Label(body, text="数据目录", bg=t.bg, fg=mix(t.bg, t.fg, 0.32),
@@ -1967,10 +1974,22 @@ class DailyPlanApp:
         self.alpha_slider = None
         self.topmost_btn = None
         self.update_status = None
+        self.settings_canvas = None
 
     # -- 滚动 -----------------------------------------------------------
     def _on_wheel(self, event) -> None:
-        if self.collapsed or self.settings_open:
+        if self.collapsed:
+            return
+        if self.settings_open:
+            canvas = getattr(self, "settings_canvas", None)
+            if canvas is not None:
+                try:
+                    if canvas.winfo_exists():
+                        first, last = canvas.yview()
+                        if first > 0.0 or last < 1.0:
+                            canvas.yview_scroll(-2 if event.delta > 0 else 2, "units")
+                except Exception:
+                    pass
             return
         first, last = self.canvas.yview()
         if first <= 0.0 and last >= 1.0:
