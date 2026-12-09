@@ -1,10 +1,11 @@
 # 每日计划 · Windows 桌面小挂件
 
 > 常驻桌面的每日计划卡片：随手记一条，做完勾掉一条。纯本地、不联网、不需要登录。
+> 只有你自己点「检查更新」时才会联网。
 
 ![界面预览](docs/preview.png)
 
-一个用 Python + tkinter 写的 Windows 桌面小挂件（约 1100 行，运行时无第三方依赖）。
+一个用 Python + tkinter 写的 Windows 桌面小挂件（约 2100 行，运行时无第三方依赖）。
 圆角卡片、可换底色、背景可半透明（文字始终清晰）；计划按日期保存在本地，跨天自动切换。
 
 ## 下载即用（不需要懂编程）
@@ -15,21 +16,27 @@
 
 > 解压后请保留整个文件夹：里面的 `_internal` 是程序的一部分，只单独拷 exe 会启动失败。
 
-> 首次运行 Windows 可能提示「Windows 已保护你的电脑」，因为 exe 没有购买代码签名证书。
-> 点「更多信息」→「仍要运行」即可，之后不会再提示。
-
 想开机自启：按 `Win + R`，输入 `shell:startup` 回车，把 `每日计划.exe` 的**快捷方式**拖进打开的文件夹。
 
-## v1.2.0 更新了什么
+## 更新
 
-- **背景透明度**：只调卡片底色，文字始终 100% 不透明。做法是取窗口四周的桌面颜色，按透明度与你的背景色混合
-- **圆角**：窗口四角真正镂空，不再是方块卡片
-- **收起样式三选一**：竖条 / 方卡 / 横条，随时在设置里切换
-- **新图标**：只剩一个干净的对勾
+**已经有旧版本的人不用重新下载整个压缩包。**
+
+- 打开挂件 → `设置` → **检查更新**
+- 发现新版本后，顶部会出现一条提示，点「立即更新」
+- 它只下载程序本体（约 2 MB，压缩包是 10 MB，因为大部分是 Python 运行时）
+- 下载完自动替换并重启，**计划数据不受影响**（数据一直在 `%APPDATA%\DailyPlan`）
+
+两个例外：
+
+- **源码方式运行**（`launch.vbs`）时不会自动替换你的 `.py` 文件，只打开下载页；
+- 如果某次更新**新增了依赖**（比如引入了新库），只换 exe 会缺文件，需要在 Release 说明里写明让人重下整包。
+
+设置里还可以勾选「启动时检查更新」，默认关闭——不勾的话程序启动时不会联网。
 
 ## 收起样式
 
-点设置里的「收起时的样式」切换，收起后是这样：
+点设置里的「收起时的样式」切换：
 
 | 竖条 | 方卡 | 横条 |
 | --- | --- | --- |
@@ -71,13 +78,11 @@
 
 ## 设置
 
-- **背景颜色**：白、米黄、浅灰、浅蓝、浅绿、深灰、墨黑，也可以「自定义…」用系统取色器挑任意颜色。
-  选深色底会自动把文字换成浅色。
-- **背景透明度**：30%–100%。文字不会跟着变淡，只有卡片底色会向桌面颜色靠拢。
-- **收起时的样式**：竖条 / 方卡 / 横条。
-- **窗口置顶**：开 / 关。
-
-设置会记住，下次启动保持原样。
+- **背景颜色**：7 个预设 + 自定义取色，选深色底会自动换浅色文字
+- **背景透明度**：30%–100%，只调卡片底色，文字不会跟着变淡
+- **收起时的样式**：竖条 / 方卡 / 横条
+- **版本与更新**：当前版本、检查更新、启动时检查更新
+- **窗口置顶**：开 / 关
 
 ## 数据存在哪
 
@@ -106,9 +111,15 @@ tools/publish.py      发布到 GitHub 的脚本（走 API，不需要装 Git）
 
 ## 常见问题
 
+**更新后我的计划还在吗？**
+在。计划一直存在 `%APPDATA%\DailyPlan\plan.json`，更新只替换程序文件，不碰数据。
+
+**更新失败怎么办？**
+去 Releases 手动下载 `DailyPlan-版本.exe`，直接覆盖文件夹里的 `每日计划.exe` 就行（`_internal` 不用动）。
+
 **透明度和想象的不一样？**
 Windows 的窗口透明是「整窗一起变淡」，字也会跟着灰。所以这里没用系统透明，而是把卡片底色和窗口周围的
-桌面颜色混合——看起来像半透明，但文字保持清晰。桌面是纯色或渐变时效果最好，复杂壁纸下会更接近「纯色卡片」。
+桌面颜色混合——看起来像半透明，但文字保持清晰。纯色或渐变桌面效果最好。
 
 **为什么提供的是文件夹而不是单个 exe？**
 单文件 exe（PyInstaller `--onefile`）每次启动都要先解压到系统临时目录，遇到临时目录权限异常或被杀毒软件
@@ -118,11 +129,8 @@ Windows 的窗口透明是「整窗一起变淡」，字也会跟着灰。所以
 用 `run-console.cmd` 启动，窗口里会显示具体原因（多数是没装 Python 或缺少 tkinter）。
 
 **挂件跑到屏幕外面 / 收起后找不到了？**
-收起时是贴边的细长条，颜色跟随底色设置。把鼠标移到屏幕左右两侧靠上下三分之一处找一下，
+收起时是贴边的细长卡片，颜色跟随底色设置。把鼠标移到屏幕左右两侧靠上下三分之一处找一下，
 或双击桌面快捷方式把它叫出来。位置记录在 `plan.json` 的 `"window"` 段，删掉即可回到默认位置。
-
-**exe 被杀毒软件拦了？**
-PyInstaller 打包程序的常见误报。可以改用源码方式运行（`launch.vbs`），或把 exe 加入白名单。
 
 ## 开发
 
@@ -131,8 +139,11 @@ python tools/_selftest.py                     # 全部交互自检 + 重新生�
 python tools/_build_icon.py                   # 重新生成 每日计划.ico
 
 python tools/publish.py --repo daily-plan-widget --dry-run
-python tools/publish.py --repo daily-plan-widget --release v1.2.0
+python tools/publish.py --repo daily-plan-widget --release v1.3.0
 ```
+
+发布时会上传两个附件：`DailyPlan-<tag>-win64.zip`（整包，给新用户）和
+`DailyPlan-<tag>.exe`（程序本体，给「检查更新」用）。挂件会找 Release 里第一个 `.exe` 附件。
 
 打包（需要 `pip install pyinstaller`）：
 
@@ -142,7 +153,7 @@ pyinstaller --noconfirm --clean --onedir --noconsole --name DailyPlan ^
 ```
 
 然后把 `dist/DailyPlan/` 改名成 `dist/每日计划/`、把里面的 `DailyPlan.exe` 改名成 `每日计划.exe`，
-再压成 zip 作为 Release 附件。
+再压成 zip。
 
 ## License
 
@@ -152,5 +163,5 @@ pyinstaller --noconfirm --clean --onedir --noconsole --name DailyPlan ^
 
 **English** — A small always-on-desktop daily-plan widget for Windows, written in Python + tkinter
 (no runtime dependencies). Rounded card, themes, background-only translucency, three collapsed
-shapes, inline editing and drag-to-reorder. Data lives in `%APPDATA%\DailyPlan\plan.json`.
-MIT licensed.
+shapes, inline editing, drag-to-reorder, and a 2 MB self-updater. Data lives in
+`%APPDATA%\DailyPlan\plan.json`. MIT licensed.
