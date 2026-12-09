@@ -1,14 +1,17 @@
 # -*- coding: utf-8 -*-
 """每日计划 · Windows 桌面小挂件
 
-v1.1
-  · 设置面板：背景颜色（预设 + 自定义取色）、整窗透明度、置顶开关
-  · 收起后变成贴边小长条，可停靠在屏幕左右两侧，占用面积很小
-  · 输入框提示改为浮层，输入框本身永远是空的（不会再把提示词写进计划）
-  · 已添加的计划可以反复编辑（双击文字 / 右键菜单）
-  · 支持按住拖动排序，右键菜单也能上移、下移
-  · 关闭入口移出右上角（改为右键菜单 / 设置面板），避免误触
-  · 输入框跟随窗口宽度：窗口缩小时列表收缩，输入框始终保留
+v1.2.0
+  · 背景透明度：只调卡片底色（按桌面取色混合），文字始终不透明
+  · 圆角窗口：卡片四角真正镂空，不再是方块
+  · 收起样式三选一：竖条 / 方卡 / 横条
+  · 新的简约图标
+
+v1.1.0
+  · 设置面板：背景颜色、透明度、置顶
+  · 输入框提示改为浮层
+  · 计划可反复编辑、拖动排序
+  · 关闭入口移出右上角
 """
 
 from __future__ import annotations
@@ -16,6 +19,7 @@ from __future__ import annotations
 import ctypes
 import datetime
 import json
+import math
 import os
 import sys
 import uuid
@@ -23,14 +27,17 @@ import tkinter as tk
 from tkinter import colorchooser, font as tkfont
 from tkinter import messagebox
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 APP_NAME = "每日计划"
 MUTEX_NAME = "Local\\DailyPlanWidget.v1"
 WEEKDAYS = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"]
 HINT = "添加今天的计划，按回车保存"
 FONT_UI = "Microsoft YaHei UI"
 
-# 预设底色：(名字, 颜色)
+KEY_COLOR = "#fe01fe"            # 透明色键：这个颜色的像素会被 Windows 镂空
+CARD_RADIUS = 14                 # 逻辑像素
+PAD = 10                         # 内容相对卡片边缘的内缩
+
 PRESETS = [
     ("白", "#ffffff"),
     ("米黄", "#fbf4e4"),
@@ -41,8 +48,11 @@ PRESETS = [
     ("墨黑", "#141517"),
 ]
 
-MIN_W, MIN_H = 250, 210          # 逻辑像素，会按缩放换算
-MIN_ALPHA, MAX_ALPHA = 0.40, 1.0
+PILL_STYLES = [("A", "竖条"), ("B", "方卡"), ("C", "横条")]
+PILL_SIZES = {"A": (42, 140), "B": (70, 70), "C": (116, 42)}
+
+MIN_W, MIN_H = 250, 210
+MIN_ALPHA, MAX_ALPHA = 0.30, 1.0
 
 
 # --------------------------------------------------------------------------
@@ -61,7 +71,6 @@ def rgb_to_hex(rgb) -> str:
 
 
 def mix(color_a: str, color_b: str, ratio: float) -> str:
-    """把 b 按 ratio 混进 a。"""
     ra, ga, ba = hex_to_rgb(color_a)
     rb, gb, bb = hex_to_rgb(color_b)
     return rgb_to_hex((ra + (rb - ra) * ratio, ga + (gb - ga) * ratio, ba + (bb - ba) * ratio))
@@ -76,7 +85,7 @@ def luminance(color: str) -> float:
     return 0.2126 * channel(r) + 0.7152 * channel(g) + 0.0722 * channel(b)
 
 
-def is_hex_color(value: str) -> bool:
+def is_hex_color(value) -> bool:
     if not isinstance(value, str):
         return False
     value = value.strip()
@@ -90,7 +99,7 @@ def is_hex_color(value: str) -> bool:
 
 
 class Theme:
-    """由背景色推导出整套配色，深色底自动切成浅色字。"""
+    """由卡片底色推导整套配色；深色底自动换浅色字。"""
 
     def __init__(self, bg: str):
         self.bg = bg if is_hex_color(bg) else "#ffffff"
@@ -100,7 +109,6 @@ class Theme:
         self.sub = mix(self.bg, fg, 0.46)
         self.done = mix(self.bg, fg, 0.36)
         self.line = mix(self.bg, fg, 0.12)
-        self.head = mix(self.bg, fg, 0.045)
         self.hover = mix(self.bg, fg, 0.065)
         self.field = mix(self.bg, fg, 0.055)
         self.check_border = mix(self.bg, fg, 0.32)
@@ -130,15 +138,56 @@ def virtual_screen() -> tuple[int, int, int, int]:
             u.GetSystemMetrics(78), u.GetSystemMetrics(79))
 
 
-_APP_DIR_CACHE: str | None = None
+def desktop_average(x: int, y: int, w: int, h: int) -> str | None:
+    """取窗口四周（外侧 6px）桌面的平均色，用来模拟「背景半透明」。
+
+    文字保持不透明，所以不能用整窗 alpha；这里改成把卡片底色和桌面颜色混合。
+    """
+    try:
+        user32 = ctypes.windll.user32
+        gdi32 = ctypes.windll.gdi32
+        user32.GetDC.argtypes = [ctypes.c_void_p]
+        user32.GetDC.restype = ctypes.c_void_p
+        user32.ReleaseDC.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        gdi32.GetPixel.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
+        gdi32.GetPixel.restype = ctypes.c_uint
+
+        hdc = user32.GetDC(None)
+        if not hdc:
+            return None
+        try:
+            vx, vy, vw, vh = virtual_screen()
+            points = []
+            for fx in (0.15, 0.5, 0.85):
+                points.append((x + w * fx, y - 6))
+                points.append((x + w * fx, y + h + 6))
+            for fy in (0.15, 0.5, 0.85):
+                points.append((x - 6, y + h * fy))
+                points.append((x + w + 6, y + h * fy))
+
+            total = [0, 0, 0]
+            count = 0
+            for px, py in points:
+                xi = int(max(vx, min(px, vx + vw - 1)))
+                yi = int(max(vy, min(py, vy + vh - 1)))
+                color = gdi32.GetPixel(hdc, xi, yi)
+                if color == 0xFFFFFFFF:
+                    continue
+                total[0] += color & 0xFF
+                total[1] += (color >> 8) & 0xFF
+                total[2] += (color >> 16) & 0xFF
+                count += 1
+        finally:
+            user32.ReleaseDC(None, hdc)
+        if not count:
+            return None
+        return rgb_to_hex([c / count for c in total])
+    except Exception:
+        return None
 
 
 def app_dir() -> str:
-    """找一个真的能写入的数据目录。
-
-    %APPDATA% 在某些环境（权限被改过、企业策略、沙箱）下会拒绝写入，
-    那样计划会静默保存失败；所以这里逐个候选做一次真实写入测试，取第一个可用的。
-    """
+    """找一个真的能写入的数据目录（权限异常时自动换下一个）。"""
     global _APP_DIR_CACHE
     if _APP_DIR_CACHE:
         return _APP_DIR_CACHE
@@ -151,8 +200,8 @@ def app_dir() -> str:
     if local:
         candidates.append(os.path.join(local, "DailyPlan"))
     try:
-        beside = os.path.join(os.path.dirname(os.path.abspath(sys.executable)), "DailyPlan-data")
-        candidates.append(beside)
+        candidates.append(os.path.join(
+            os.path.dirname(os.path.abspath(sys.executable)), "DailyPlan-data"))
     except Exception:
         pass
     candidates.append(os.path.join(os.path.expanduser("~"), "DailyPlan"))
@@ -173,12 +222,14 @@ def app_dir() -> str:
     return candidates[0]
 
 
+_APP_DIR_CACHE: str | None = None
+
+
 def log(message: str) -> None:
-    """轻量日志：出错时用户能把这段发出来。"""
     try:
         with open(os.path.join(app_dir(), "app.log"), "a", encoding="utf-8") as f:
             f.write("%s %s\n" % (datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"), message))
-    except Exception as error:      # 日志失败不能影响主流程
+    except Exception as error:
         try:
             print("[log] failed: %r" % (error,), flush=True)
         except Exception:
@@ -195,14 +246,14 @@ def claim_single_instance() -> bool:
         kernel32 = ctypes.windll.kernel32
         user32 = ctypes.windll.user32
         handle = kernel32.CreateMutexW(None, False, MUTEX_NAME)
-        already = (handle == 0) or (kernel32.GetLastError() == 183)  # ERROR_ALREADY_EXISTS
+        already = (handle == 0) or (kernel32.GetLastError() == 183)
         if not already:
             return True
         hwnd = user32.FindWindowW(None, APP_NAME)
         if not hwnd:
             log("mutex exists but no window found; starting anyway")
             return True
-        user32.ShowWindow(hwnd, 9)          # SW_RESTORE
+        user32.ShowWindow(hwnd, 9)
         user32.BringWindowToTop(hwnd)
         user32.SetForegroundWindow(hwnd)
         log("existing window raised; exiting")
@@ -231,10 +282,10 @@ class Store:
             "topmost": True,
             "dock": "right",
             "pill_y": None,
+            "pill_style": "A",
         }
         self._load()
 
-    # -- 读写 -----------------------------------------------------------
     def _load(self) -> None:
         try:
             with open(self.path, "r", encoding="utf-8") as f:
@@ -259,15 +310,16 @@ class Store:
         window = raw.get("window")
         if isinstance(window, dict):
             self.window = window
-            # 老版本把状态放在 window 里，迁移到 ui
             for key in ("collapsed", "topmost"):
                 if key in window:
                     self.ui[key] = bool(window[key])
         ui = raw.get("ui")
         if isinstance(ui, dict):
             self.ui.update({k: v for k, v in ui.items() if k in self.ui})
-        if not is_hex_color(str(self.ui.get("bg"))):
+        if not is_hex_color(str(self.ui.get("bg"))) or str(self.ui.get("bg")).lower() == KEY_COLOR:
             self.ui["bg"] = "#ffffff"
+        if self.ui.get("pill_style") not in PILL_SIZES:
+            self.ui["pill_style"] = "A"
         try:
             self.ui["alpha"] = max(MIN_ALPHA, min(MAX_ALPHA, float(self.ui.get("alpha", 1.0))))
         except Exception:
@@ -275,7 +327,7 @@ class Store:
 
     def save(self) -> None:
         payload = {
-            "version": 2,
+            "version": 3,
             "days": self.days,
             "window": {k: v for k, v in self.window.items() if k in ("x", "y", "w", "h")},
             "ui": self.ui,
@@ -325,7 +377,6 @@ class Store:
     def clear_done(self, day: str) -> None:
         self.days[day] = [t for t in self.days.get(day, []) if not t.get("done")]
 
-    # -- 顺延 -----------------------------------------------------------
     def unfinished_before(self, day: str) -> tuple[str, list[dict]]:
         keys = sorted(k for k in self.days if k < day)
         for key in reversed(keys):
@@ -347,32 +398,36 @@ class TaskRow:
 
 
 class AlphaSlider(tk.Canvas):
-    """自绘的透明度滑杆：系统 Scale 在深色底上几乎看不见。"""
+    """自绘透明度滑杆（系统 Scale 在深色底上看不清）。"""
 
-    def __init__(self, parent, theme, px, value, on_change):
+    def __init__(self, parent, theme, px, value, on_change, on_commit=None):
         super().__init__(parent, bg=theme.bg, height=px(24), highlightthickness=0, bd=0,
                          cursor="hand2")
         self.theme = theme
         self.px = px
         self.value = value
         self.on_change = on_change
+        self.on_commit = on_commit
         self.bind("<Configure>", lambda e: self.draw())
         self.bind("<Button-1>", self._press)
         self.bind("<B1-Motion>", self._press)
+        self.bind("<ButtonRelease-1>", self._release)
+
+    def _release(self, _event) -> None:
+        if self.on_commit:
+            self.on_commit(self.value)
 
     def set(self, value: float) -> None:
         self.value = max(MIN_ALPHA, min(MAX_ALPHA, float(value)))
         self.draw()
 
     def _press(self, event) -> None:
-        width = self.winfo_width()
         pad = self.px(9)
-        span = max(1, width - 2 * pad)
+        span = max(1, self.winfo_width() - 2 * pad)
         ratio = max(0.0, min(1.0, (event.x - pad) / float(span)))
-        value = MIN_ALPHA + (MAX_ALPHA - MIN_ALPHA) * ratio
-        self.value = value
+        self.value = MIN_ALPHA + (MAX_ALPHA - MIN_ALPHA) * ratio
         self.draw()
-        self.on_change(value)
+        self.on_change(self.value)
 
     def draw(self) -> None:
         self.delete("all")
@@ -397,6 +452,36 @@ class AlphaSlider(tk.Canvas):
 
 
 # --------------------------------------------------------------------------
+# 圆角卡片绘制
+# --------------------------------------------------------------------------
+def rounded_points(x0, y0, x1, y1, radius, steps=8):
+    """圆角矩形的采样点，供 canvas.create_polygon 使用。"""
+    r = max(0.0, min(radius, (x1 - x0) / 2.0, (y1 - y0) / 2.0))
+    if r <= 0.5:
+        return [x0, y0, x1, y0, x1, y1, x0, y1]
+    pts = []
+    corners = [
+        (x1 - r, y0 + r, -90, 0),
+        (x1 - r, y1 - r, 0, 90),
+        (x0 + r, y1 - r, 90, 180),
+        (x0 + r, y0 + r, 180, 270),
+    ]
+    for cx, cy, start, end in corners:
+        for i in range(steps + 1):
+            angle = math.radians(start + (end - start) * i / steps)
+            pts.extend((cx + r * math.cos(angle), cy + r * math.sin(angle)))
+    return pts
+
+
+def draw_card(canvas, x0, y0, x1, y1, radius, fill, outline=None, tag="card"):
+    """在 canvas 上画一个圆角卡片（先多边形填充，再描边）。"""
+    points = rounded_points(x0 + 0.5, y0 + 0.5, x1 - 0.5, y1 - 0.5, radius)
+    canvas.create_polygon(points, fill=fill, outline="", tags=tag)
+    if outline:
+        canvas.create_polygon(points, fill="", outline=outline, width=1, tags=tag)
+
+
+# --------------------------------------------------------------------------
 # 主界面
 # --------------------------------------------------------------------------
 class DailyPlanApp:
@@ -406,31 +491,90 @@ class DailyPlanApp:
         self.day = today_key()
         self.collapsed = bool(self.store.ui.get("collapsed"))
         self.topmost = bool(self.store.ui.get("topmost", True))
+        self.pill_style = self.store.ui.get("pill_style", "A")
         self.settings_open = False
 
         self._rows: list[TaskRow] = []
-        self._press = None            # 行上的按下状态（点击 / 拖动排序）
+        self._press = None
         self._pending_click = None
-        self._drag_state = None       # 拖动窗口
-        self._resize_state = None     # 拖动缩放
-        self._edit = None             # 正在编辑：{"task","entry","label"}
+        self._drag_state = None
+        self._resize_state = None
+        self._edit = None
         self._save_job = None
         self._render_job = None
+        self._card_job = None
         self._last_width = 0
         self._indicator = None
+        self._hover_row = None
 
         self.scale = max(1.0, root.winfo_fpixels("1i") / 96.0)
-        self.t = Theme(self.store.ui["bg"])
+        self.sampled = None
+        self.t = Theme(self._effective_bg())
         self._make_fonts()
         self._build_ui()
         self._apply_collapsed_view()
         self.root.attributes("-topmost", self.topmost)
-        self.root.attributes("-alpha", self.store.ui["alpha"])
         self.refresh()
+        if float(self.store.ui.get("alpha", 1.0)) < 0.999:
+            self.root.after(180, self._refresh_colors)
 
         self.root.bind("<Configure>", self._on_root_configure)
         self.root.bind_all("<MouseWheel>", self._on_wheel)
-        self.root.after(20000, self._tick)
+        self.root.after(18000, self._tick)
+
+    # -- 颜色 -----------------------------------------------------------
+    def _effective_bg(self) -> str:
+        """背景透明度：把底色和窗口四周的桌面颜色混合。文字永远不透明。"""
+        base = self.store.ui["bg"]
+        alpha = float(self.store.ui.get("alpha", 1.0))
+        if alpha >= 0.999:
+            return base
+        try:
+            w = self.root.winfo_width()
+            h = self.root.winfo_height()
+            x = self.root.winfo_x()
+            y = self.root.winfo_y()
+            if w > 20 and h > 20:
+                sampled = desktop_average(x, y, w, h)
+                if sampled:
+                    self.sampled = sampled
+                    return mix(base, sampled, 1.0 - alpha)
+        except Exception:
+            pass
+        if self.sampled:
+            return mix(base, self.sampled, 1.0 - alpha)
+        return base
+
+    def _refresh_colors(self) -> None:
+        color = self._effective_bg()
+        if color == self.t.bg:
+            self._draw_background()
+            return
+        scroll = None
+        if hasattr(self, "canvas") and not self.collapsed:
+            try:
+                scroll = self.canvas.yview()[0]
+            except Exception:
+                scroll = None
+        was_settings = self.settings_open
+        self.close_settings()
+        self.t = Theme(color)
+        for widget in self.root.winfo_children():
+            widget.destroy()
+        self._rows = []
+        self._indicator = None
+        self._build_ui()
+        self.render()
+        self._apply_collapsed_view()
+        if scroll and hasattr(self, "canvas"):
+            try:
+                self.canvas.yview_moveto(scroll)
+            except Exception:
+                pass
+        self._update_carry()
+        self._draw_pill()
+        if was_settings:
+            self.open_settings()
 
     # -- 尺寸/字体 -------------------------------------------------------
     def px(self, value: float) -> int:
@@ -446,42 +590,49 @@ class DailyPlanApp:
         self.f_tiny = tkfont.Font(family=FONT_UI, size=-p(11))
         self.f_btn = tkfont.Font(family=FONT_UI, size=-p(12))
         self.f_entry = tkfont.Font(family=FONT_UI, size=-p(13))
+        self.f_pill = tkfont.Font(family=FONT_UI, size=-p(11))
 
     # -- 构建界面 --------------------------------------------------------
     def _build_ui(self) -> None:
         t = self.t
         root = self.root
-        root.configure(bg=t.line)
+        root.configure(bg=KEY_COLOR)
         root.overrideredirect(True)
+        try:
+            root.attributes("-transparentcolor", KEY_COLOR)
+        except Exception:
+            pass
 
+        # 圆角卡片背景（整窗图层）
+        self.bg_canvas = tk.Canvas(root, bg=KEY_COLOR, highlightthickness=0, bd=0)
+        self.bg_canvas.pack(side="top", fill="both", expand=True)
+        self.bg_canvas.bind("<Configure>", lambda e: self._schedule_card())
+        self.bg_canvas.bind("<Button-1>", self._pill_press)
+        self.bg_canvas.bind("<B1-Motion>", self._pill_motion)
+        self.bg_canvas.bind("<ButtonRelease-1>", self._pill_release)
+        self.bg_canvas.bind("<Button-3>", self._pill_menu)
+
+        # 内容区（内缩 PAD，四角才不会盖住圆角）
+        pad = self.px(PAD)
         self.shell = tk.Frame(root, bg=t.bg)
-        self.shell.pack(side="top", fill="both", expand=True, padx=1, pady=1)
+        self.shell.place(x=pad, y=pad, relwidth=1, relheight=1,
+                         width=-2 * pad, height=-2 * pad)
 
-        # ---- 收起后的贴边长条 ----
-        self.pill = tk.Canvas(self.shell, bg=t.bg, highlightthickness=0, bd=0, cursor="hand2")
-        self.pill.bind("<Configure>", lambda e: self._draw_pill())
-        self.pill.bind("<Button-1>", self._pill_press)
-        self.pill.bind("<B1-Motion>", self._pill_motion)
-        self.pill.bind("<ButtonRelease-1>", self._pill_release)
-        self.pill.bind("<Button-3>", self._pill_menu)
-
-        # ---- 标题栏 ----
-        self.header = tk.Frame(self.shell, bg=t.head)
+        self.header = tk.Frame(self.shell, bg=t.bg)
         self.header.pack(side="top", fill="x")
 
-        head_left = tk.Frame(self.header, bg=t.head)
-        head_left.pack(side="left", fill="x", expand=True, padx=(self.px(14), 0), pady=self.px(9))
-
-        self.title_lbl = tk.Label(head_left, text=APP_NAME, bg=t.head, fg=t.fg,
+        head_left = tk.Frame(self.header, bg=t.bg)
+        head_left.pack(side="left", fill="x", expand=True, padx=(self.px(8), 0),
+                       pady=(self.px(6), self.px(4)))
+        self.title_lbl = tk.Label(head_left, text=APP_NAME, bg=t.bg, fg=t.fg,
                                   font=self.f_title, anchor="w")
         self.title_lbl.pack(side="top", anchor="w")
-        self.date_lbl = tk.Label(head_left, text="", bg=t.head, fg=t.sub,
+        self.date_lbl = tk.Label(head_left, text="", bg=t.bg, fg=t.sub,
                                  font=self.f_date, anchor="w")
         self.date_lbl.pack(side="top", anchor="w", pady=(self.px(1), 0))
 
-        head_right = tk.Frame(self.header, bg=t.head)
-        head_right.pack(side="right", padx=(0, self.px(10)), pady=(self.px(9), 0))
-
+        head_right = tk.Frame(self.header, bg=t.bg)
+        head_right.pack(side="right", padx=(0, self.px(4)), pady=(self.px(6), 0))
         self.btn_settings = self._header_button(head_right, "设置", self.open_settings)
         self.btn_pin = self._header_button(head_right, "置顶", self.toggle_topmost)
         self.btn_fold = self._header_button(head_right, "收起", lambda: self.set_collapsed(True))
@@ -492,15 +643,15 @@ class DailyPlanApp:
             widget.bind("<ButtonRelease-1>", self._drag_release)
 
         self.header_line = tk.Frame(self.shell, bg=t.line, height=1)
-        self.header_line.pack(side="top", fill="x")
+        self.header_line.pack(side="top", fill="x", padx=self.px(12))
 
-        # ---- 主体 ----
         self.body = tk.Frame(self.shell, bg=t.bg)
         self.body.pack(side="top", fill="both", expand=True)
 
         # 进度
         self.prog_area = tk.Frame(self.body, bg=t.bg)
-        self.prog_area.pack(side="top", fill="x", padx=self.px(14), pady=(self.px(11), self.px(4)))
+        self.prog_area.pack(side="top", fill="x", padx=self.px(14),
+                            pady=(self.px(10), self.px(4)))
         self.prog_label = tk.Label(self.prog_area, text="今日进度", bg=t.bg, fg=t.sub,
                                    font=self.f_small, anchor="w")
         self.prog_label.pack(side="left")
@@ -513,9 +664,9 @@ class DailyPlanApp:
         self.prog_canvas.pack(side="top", fill="x", padx=self.px(14))
         self.prog_canvas.bind("<Configure>", lambda e: self._draw_progress())
 
-        # 底部输入框：先于列表 pack，保证窗口变小时列表先收缩
+        # 底部输入框（先于列表 pack，窗口变小时列表先收缩）
         self.footer = tk.Frame(self.body, bg=t.bg)
-        self.footer.pack(side="bottom", fill="x", padx=self.px(14), pady=self.px(10))
+        self.footer.pack(side="bottom", fill="x", padx=self.px(12), pady=self.px(10))
 
         self.field = tk.Frame(self.footer, bg=t.field)
         self.field.pack(side="left", fill="x", expand=True)
@@ -537,7 +688,6 @@ class DailyPlanApp:
         self.add_btn.pack(side="right", fill="y")
         self.add_btn.bind("<Button-1>", lambda e: self.add_from_entry())
 
-        # 提示语是浮层，输入框本身永远为空 —— 不会再被写进计划里
         self.hint = tk.Label(self.field, text=HINT, bg=t.field, fg=t.sub, font=self.f_entry)
         self.hint.place(x=self.px(11), rely=0.5, anchor="w")
         self.hint.bind("<Button-1>", lambda e: self.entry.focus_set())
@@ -550,8 +700,8 @@ class DailyPlanApp:
         self.carry_dismiss = tk.Label(self.carry_bar, text="\u2715", bg=t.soft, fg=t.sub,
                                       font=self.f_small, cursor="hand2")
         self.carry_dismiss.pack(side="right", padx=(0, self.px(9)))
-        self.carry_btn = tk.Label(self.carry_bar, text="一键顺延", bg=t.accent_fill, fg=t.on_accent,
-                                  font=self.f_small, cursor="hand2",
+        self.carry_btn = tk.Label(self.carry_bar, text="一键顺延", bg=t.accent_fill,
+                                  fg=t.on_accent, font=self.f_small, cursor="hand2",
                                   padx=self.px(8), pady=self.px(1))
         self.carry_btn.pack(side="right", padx=(0, self.px(8)), pady=self.px(4))
         self.carry_btn.bind("<Button-1>", lambda e: self.carry_over())
@@ -559,7 +709,7 @@ class DailyPlanApp:
 
         # 列表
         self.list_wrap = tk.Frame(self.body, bg=t.bg)
-        self.list_wrap.pack(side="top", fill="both", expand=True, pady=(self.px(6), 0))
+        self.list_wrap.pack(side="top", fill="both", expand=True, pady=(self.px(4), 0))
         self.canvas = tk.Canvas(self.list_wrap, bg=t.bg, highlightthickness=0, bd=0,
                                 yscrollincrement=self.px(24))
         self.canvas.pack(side="left", fill="both", expand=True)
@@ -576,82 +726,164 @@ class DailyPlanApp:
         self.grip.bind("<B1-Motion>", self._resize_motion)
         self.grip.bind("<ButtonRelease-1>", self._resize_release)
 
-        self.header.bind("<Button-3>", self._header_menu)
-        self.canvas.bind("<Button-3>", self._list_menu)
+        self.header.bind("<Button-3>", self._list_menu)
+        self._draw_background()
 
     def _header_button(self, parent: tk.Frame, text: str, command) -> tk.Label:
         t = self.t
-        btn = tk.Label(parent, text=text, bg=t.head, fg=t.sub, font=self.f_btn,
+        btn = tk.Label(parent, text=text, bg=t.bg, fg=t.sub, font=self.f_btn,
                        cursor="hand2", padx=self.px(7), pady=self.px(2))
         btn.pack(side="left", padx=(self.px(2), 0))
         btn.bind("<Button-1>", lambda e: command())
         btn.bind("<Enter>", lambda e: btn.configure(bg=t.hover, fg=t.fg))
-        btn.bind("<Leave>", lambda e: btn.configure(bg=t.head))
+        btn.bind("<Leave>", lambda e: btn.configure(bg=t.bg))
         return btn
 
-    # -- 主题 -----------------------------------------------------------
-    def _rebuild(self) -> None:
-        """换配色后整窗重建：销毁 shell 再按新主题重建。"""
-        was_settings = self.settings_open
-        self.cancel_edit()
-        self.close_settings()
-        for widget in self.root.winfo_children():
-            widget.destroy()
-        self._rows = []
-        self._indicator = None
-        self._build_ui()
-        self.refresh()
-        self._apply_collapsed_view()
-        if was_settings:
-            self.open_settings()
+    # -- 卡片背景 --------------------------------------------------------
+    def _schedule_card(self) -> None:
+        if self._card_job:
+            try:
+                self.root.after_cancel(self._card_job)
+            except Exception:
+                pass
+        self._card_job = self.root.after(30, self._draw_background)
 
-    def set_bg(self, color: str) -> None:
-        if not is_hex_color(color):
+    def _draw_background(self) -> None:
+        self._card_job = None
+        if not hasattr(self, "bg_canvas") or not self.bg_canvas.winfo_exists():
             return
-        color = color.lower()
-        if len(color) == 4:
-            color = "#" + "".join(c * 2 for c in color[1:])
-        if color == self.t.bg:
+        t = self.t
+        canvas = self.bg_canvas
+        canvas.delete("all")
+        if self.collapsed:
+            # 用目标尺寸画，别用 canvas 当前尺寸（窗口刚缩小时它还没更新）
+            width, height = self._pill_size()
+            self._draw_pill(width, height)
             return
-        self.store.ui["bg"] = color
-        self.t = Theme(color)
-        self._schedule_save()
-        self._rebuild()
+        width = canvas.winfo_width()
+        height = canvas.winfo_height()
+        if width <= 4 or height <= 4:
+            width = self.root.winfo_width()
+            height = self.root.winfo_height()
+        if width <= 4 or height <= 4:
+            return
+        draw_card(canvas, 0, 0, width, height, self.px(CARD_RADIUS), t.bg, t.line)
 
-    def set_alpha(self, value: float) -> None:
-        value = max(MIN_ALPHA, min(MAX_ALPHA, float(value)))
-        self.store.ui["alpha"] = round(value, 2)
-        self.root.attributes("-alpha", self.store.ui["alpha"])
-        widget = getattr(self, "alpha_value", None)
-        if widget is not None:
-            try:
-                if widget.winfo_exists():
-                    widget.configure(text="%d%%" % round(self.store.ui["alpha"] * 100))
-            except Exception:
-                pass
-        slider = getattr(self, "alpha_slider", None)
-        if slider is not None:
-            try:
-                if slider.winfo_exists() and abs(slider.value - self.store.ui["alpha"]) > 0.005:
-                    slider.set(self.store.ui["alpha"])
-            except Exception:
-                pass
-        self._schedule_save()
+    # -- 收起卡片 --------------------------------------------------------
+    def _pill_size(self) -> tuple[int, int]:
+        w, h = PILL_SIZES.get(self.pill_style, PILL_SIZES["A"])
+        return self.px(w), self.px(h)
 
-    def toggle_topmost(self) -> None:
-        self.topmost = not self.topmost
-        self.root.attributes("-topmost", self.topmost)
-        self.store.ui["topmost"] = self.topmost
-        self._schedule_save()
-        button = getattr(self, "btn_pin", None)
-        if button is not None:
-            try:
-                if button.winfo_exists():
-                    button.configure(fg=self.t.accent if self.topmost else self.t.sub)
-            except Exception:
-                pass
-        if self.settings_open:
-            self.open_settings()
+    def _draw_pill(self, width: int | None = None, height: int | None = None) -> None:
+        if not self.collapsed or not hasattr(self, "bg_canvas"):
+            return
+        canvas = self.bg_canvas
+        if not canvas.winfo_exists():
+            return
+        t = self.t
+        width = width or canvas.winfo_width()
+        height = height or canvas.winfo_height()
+        if width <= 4 or height <= 4:
+            return
+        canvas.delete("all")
+
+        tasks = self.store.tasks(self.day)
+        total = len(tasks)
+        done = sum(1 for x in tasks if x.get("done"))
+        ratio = (done / total) if total else 0.0
+        text_progress = ("%d/%d" % (done, total)) if total else "—"
+
+        if self.pill_style == "B":
+            radius = self.px(16)
+        elif self.pill_style == "C":
+            radius = height / 2.0
+        else:
+            radius = self.px(14)
+        draw_card(canvas, 0, 0, width, height, radius, t.bg, t.line)
+
+        cx = width / 2.0
+        if self.pill_style == "A":
+            # 竖条：竖向「每日计划」，下方进度
+            canvas.create_text(cx, height * 0.36, text=APP_NAME, angle=90,
+                               fill=t.sub, font=self.f_pill)
+            canvas.create_text(cx, height * 0.76, text=text_progress, angle=90,
+                               fill=t.accent, font=self.f_pill)
+            top = height * 0.10
+            bottom = height * 0.90
+            bar_x = width - self.px(7)
+            canvas.create_line(bar_x, bottom, bar_x, top, width=max(1, self.px(3)),
+                               fill=t.line, capstyle="round")
+            if ratio > 0:
+                canvas.create_line(bar_x, bottom, bar_x, bottom - (bottom - top) * ratio,
+                                   width=max(1, self.px(3)), fill=t.accent_fill,
+                                   capstyle="round")
+        elif self.pill_style == "B":
+            # 方卡：大字进度 + 底部细进度条
+            canvas.create_text(cx, height * 0.44, text=text_progress, fill=t.fg,
+                               font=self.f_title)
+            canvas.create_text(cx, height * 0.68, text="今日", fill=t.sub, font=self.f_tiny)
+            pad = self.px(12)
+            y = height - self.px(11)
+            canvas.create_line(pad, y, width - pad, y, width=max(1, self.px(2)),
+                               fill=t.line, capstyle="round")
+            if ratio > 0:
+                canvas.create_line(pad, y, pad + (width - 2 * pad) * ratio, y,
+                                   width=max(1, self.px(2)), fill=t.accent_fill,
+                                   capstyle="round")
+        else:
+            # 横条：左边圆点 + 进度
+            dot_r = self.px(4)
+            canvas.create_oval(self.px(13), height / 2 - dot_r, self.px(13) + 2 * dot_r,
+                               height / 2 + dot_r, fill=t.accent_fill, outline="")
+            canvas.create_text(self.px(30), height / 2, text=text_progress, anchor="w",
+                               fill=t.fg, font=self.f_small)
+            canvas.create_text(width - self.px(12), height / 2,
+                               text=("%d%%" % round(ratio * 100)) if total else "",
+                               anchor="e", fill=t.sub, font=self.f_tiny)
+
+    def _pill_press(self, event) -> None:
+        if not self.collapsed:
+            return
+        self._drag_state = [event.x_root, event.y_root, self.root.winfo_x(),
+                            self.root.winfo_y(), False]
+
+    def _pill_motion(self, event) -> None:
+        if not self.collapsed or not self._drag_state:
+            return
+        sx, sy, wx, wy, moved = self._drag_state
+        if abs(event.x_root - sx) > 3 or abs(event.y_root - sy) > 3:
+            moved = True
+        self.root.geometry("+%d+%d" % (wx, wy + (event.y_root - sy)))
+        self._drag_state[4] = moved
+
+    def _pill_release(self, _event) -> None:
+        if not self.collapsed:
+            return
+        state, self._drag_state = self._drag_state, None
+        if not state:
+            return
+        if state[4]:
+            self.store.ui["pill_y"] = self.root.winfo_y()
+            self._schedule_save()
+        else:
+            self.set_collapsed(False)
+
+    def _pill_menu(self, event) -> None:
+        if not self.collapsed:
+            self._list_menu(event)
+            return
+        t = self.t
+        menu = tk.Menu(self.root, tearoff=0, bg=t.bg, fg=t.fg,
+                       activebackground=t.accent_fill, activeforeground=t.on_accent, bd=0)
+        menu.add_command(label="展开", command=lambda: self.set_collapsed(False))
+        menu.add_command(label="设置…",
+                         command=lambda: (self.set_collapsed(False), self.open_settings()))
+        menu.add_separator()
+        menu.add_command(label="退出", command=self.close)
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
 
     # -- 几何 -----------------------------------------------------------
     def _apply_collapsed_view(self) -> None:
@@ -659,17 +891,23 @@ class DailyPlanApp:
             for widget in (self.header, self.header_line, self.body):
                 widget.pack_forget()
             self.grip.place_forget()
-            self.pill.pack(side="top", fill="both", expand=True)
+            self.shell.place_forget()
             self._size_pill()
-            self._draw_pill()
+            # 先让窗口尺寸真正生效，否则会拿旧尺寸画卡片
+            self.root.update_idletasks()
+            self._draw_background()
         else:
-            self.pill.pack_forget()
+            pad = self.px(PAD)
+            self.shell.place(x=pad, y=pad, relwidth=1, relheight=1,
+                             width=-2 * pad, height=-2 * pad)
             self.header.pack(side="top", fill="x")
-            self.header_line.pack(side="top", fill="x")
+            self.header_line.pack(side="top", fill="x", padx=self.px(12))
             self.body.pack(side="top", fill="both", expand=True)
             self.grip.place(relx=1.0, rely=1.0, anchor="se",
-                            x=-self.px(4), y=-self.px(3))
+                            x=-self.px(3), y=-self.px(2))
             self._restore_geometry()
+            self.root.update_idletasks()
+            self._draw_background()
 
     def _restore_geometry(self) -> None:
         vx, vy, vw, vh = virtual_screen()
@@ -685,8 +923,7 @@ class DailyPlanApp:
 
     def _size_pill(self) -> None:
         vx, vy, vw, vh = virtual_screen()
-        w = self.px(38)
-        h = self.px(132)
+        w, h = self._pill_size()
         dock = self.store.ui.get("dock") or "right"
         y = self.store.ui.get("pill_y")
         if y is None:
@@ -708,9 +945,11 @@ class DailyPlanApp:
         self._schedule_save()
 
     def _on_root_configure(self, event) -> None:
-        if event.widget is not self.root or self.collapsed:
+        if event.widget is not self.root:
             return
-        self._remember_geometry()
+        self._schedule_card()
+        if not self.collapsed:
+            self._remember_geometry()
 
     def _schedule_save(self) -> None:
         if self._save_job:
@@ -738,6 +977,7 @@ class DailyPlanApp:
         if self._drag_state:
             self._drag_state = None
             self._remember_geometry()
+            self._refresh_colors()
 
     def _resize_press(self, event) -> None:
         self._resize_state = (event.x_root, event.y_root,
@@ -756,6 +996,7 @@ class DailyPlanApp:
             self._resize_state = None
             self._remember_geometry()
             self.render()
+            self._refresh_colors()
 
     # -- 收起 / 展开 -----------------------------------------------------
     def set_collapsed(self, value: bool, remember: bool = True) -> None:
@@ -769,80 +1010,76 @@ class DailyPlanApp:
             center = self.root.winfo_x() + self.root.winfo_width() / 2.0
             self.store.ui["dock"] = "left" if center < vx + vw / 2.0 else "right"
             self.store.ui["pill_y"] = self.root.winfo_y()
-            self.store.ui["w"] = self.root.winfo_width()
-            self.store.ui["h"] = self.root.winfo_height()
         self.collapsed = value
         self.store.ui["collapsed"] = value
         self._schedule_save()
+        self.t = Theme(self._effective_bg())
         self._apply_collapsed_view()
+        if float(self.store.ui.get("alpha", 1.0)) < 0.999:
+            self.root.after(40, self._refresh_colors)
 
-    def _pill_press(self, event) -> None:
-        self._drag_state = (event.x_root, event.y_root, self.root.winfo_x(),
-                            self.root.winfo_y(), False)
-
-    def _pill_motion(self, event) -> None:
-        if not self._drag_state:
+    def set_pill_style(self, style: str) -> None:
+        if style not in PILL_SIZES or style == self.pill_style:
             return
-        sx, sy, wx, wy, moved = self._drag_state
-        if abs(event.y_root - sy) > 3 or abs(event.x_root - sx) > 3:
-            moved = True
-        ny = wy + (event.y_root - sy)
-        self.root.geometry("+%d+%d" % (wx, ny))
-        self._drag_state = (sx, sy, wx, wy, moved)
+        self.pill_style = style
+        self.store.ui["pill_style"] = style
+        self._schedule_save()
+        if self.collapsed:
+            self._apply_collapsed_view()
+        if self.settings_open:
+            self.open_settings()
 
-    def _pill_release(self, _event) -> None:
-        state = self._drag_state
-        self._drag_state = None
-        if not state:
+    # -- 主题设置 --------------------------------------------------------
+    def set_bg(self, color: str) -> None:
+        if not is_hex_color(color):
             return
-        moved = state[4]
-        if moved:
-            self.store.ui["pill_y"] = self.root.winfo_y()
-            self._schedule_save()
-        else:
-            self.set_collapsed(False)
-
-    def _pill_menu(self, event) -> None:
-        t = self.t
-        menu = tk.Menu(self.root, tearoff=0, bg=t.bg, fg=t.fg,
-                       activebackground=t.accent_fill, activeforeground=t.on_accent, bd=0)
-        menu.add_command(label="展开", command=lambda: self.set_collapsed(False))
-        menu.add_command(label="设置…", command=lambda: (self.set_collapsed(False), self.open_settings()))
-        menu.add_separator()
-        menu.add_command(label="退出", command=self.close)
-        try:
-            menu.tk_popup(event.x_root, event.y_root)
-        finally:
-            menu.grab_release()
-
-    def _draw_pill(self) -> None:
-        if not hasattr(self, "pill") or not self.pill.winfo_exists():
+        color = color.lower()
+        if len(color) == 4:
+            color = "#" + "".join(c * 2 for c in color[1:])
+        if color == KEY_COLOR:
             return
-        t = self.t
-        canvas = self.pill
-        canvas.configure(bg=t.bg)
-        canvas.delete("all")
-        w = canvas.winfo_width()
-        h = canvas.winfo_height()
-        if w <= 2 or h <= 2:
+        if color == self.store.ui["bg"]:
             return
-        tasks = self.store.tasks(self.day)
-        total = len(tasks)
-        done = sum(1 for x in tasks if x.get("done"))
+        self.store.ui["bg"] = color
+        self.sampled = None
+        self._schedule_save()
+        self._refresh_colors()
 
-        canvas.create_text(w / 2, h * 0.40, text=APP_NAME, angle=90,
-                           fill=t.sub, font=self.f_small)
-        canvas.create_text(w / 2, h * 0.80, text=("%d/%d" % (done, total)) if total else "—",
-                           angle=90, fill=t.accent, font=self.f_tiny)
-        if total:
-            top = h * 0.10
-            bottom = h * 0.90
-            used = top + (bottom - top) * (done / total)
-            canvas.create_line(w - self.px(5), bottom, w - self.px(5), top,
-                               width=self.px(2), fill=t.line, capstyle="round")
-            if done:
-                canvas.create_line(w - self.px(5), bottom, w - self.px(5), used,
-                                   width=self.px(2), fill=t.accent_fill, capstyle="round")
+    def set_alpha(self, value: float, commit: bool = False) -> None:
+        value = max(MIN_ALPHA, min(MAX_ALPHA, float(value)))
+        self.store.ui["alpha"] = round(value, 2)
+        widget = getattr(self, "alpha_value", None)
+        if widget is not None:
+            try:
+                if widget.winfo_exists():
+                    widget.configure(text="%d%%" % round(self.store.ui["alpha"] * 100))
+            except Exception:
+                pass
+        slider = getattr(self, "alpha_slider", None)
+        if slider is not None:
+            try:
+                if slider.winfo_exists() and abs(slider.value - self.store.ui["alpha"]) > 0.005:
+                    slider.set(self.store.ui["alpha"])
+            except Exception:
+                pass
+        self._schedule_save()
+        if commit:
+            self._refresh_colors()
+
+    def toggle_topmost(self) -> None:
+        self.topmost = not self.topmost
+        self.root.attributes("-topmost", self.topmost)
+        self.store.ui["topmost"] = self.topmost
+        self._schedule_save()
+        button = getattr(self, "btn_pin", None)
+        if button is not None:
+            try:
+                if button.winfo_exists():
+                    button.configure(fg=self.t.accent if self.topmost else self.t.sub)
+            except Exception:
+                pass
+        if self.settings_open:
+            self.open_settings()
 
     # -- 渲染 -----------------------------------------------------------
     def _day_label(self) -> str:
@@ -851,9 +1088,9 @@ class DailyPlanApp:
 
     def refresh(self) -> None:
         self.day = today_key()
-        if hasattr(self, "date_lbl"):
+        if hasattr(self, "date_lbl") and self.date_lbl.winfo_exists():
             self.date_lbl.configure(text=self._day_label())
-        if hasattr(self, "btn_pin"):
+        if hasattr(self, "btn_pin") and self.btn_pin.winfo_exists():
             self.btn_pin.configure(fg=self.t.accent if self.topmost else self.t.sub)
         self.render()
         self._update_carry()
@@ -864,14 +1101,13 @@ class DailyPlanApp:
         for child in self.inner.winfo_children():
             child.destroy()
         self._rows = []
-        # 指示条会被上面的销毁带走，重建时要重新生成（拖拽排序用）
         self._indicator = tk.Frame(self.inner, bg=self.t.accent_fill, height=self.px(2))
         tasks = self.store.tasks(self.day)
         self._last_width = self.canvas.winfo_width()
 
         if not tasks:
             height = self.canvas.winfo_height()
-            top = max(self.px(22), int((height - self.px(86)) / 2)) if height > 1 else self.px(44)
+            top = max(self.px(20), int((height - self.px(86)) / 2)) if height > 1 else self.px(40)
             holder = tk.Frame(self.inner, bg=self.t.bg)
             holder.pack(fill="both", expand=True, pady=(top, 0))
             tk.Label(holder, text="今天还没有计划", bg=self.t.bg, fg=self.t.sub,
@@ -977,7 +1213,7 @@ class DailyPlanApp:
     def _update_progress(self, tasks: list[dict]) -> None:
         total = len(tasks)
         done = sum(1 for x in tasks if x.get("done"))
-        if hasattr(self, "prog_count"):
+        if hasattr(self, "prog_count") and self.prog_count.winfo_exists():
             self.prog_count.configure(text=("%d / %d" % (done, total)) if total else "—")
         self._draw_progress(done, total)
 
@@ -1017,10 +1253,9 @@ class DailyPlanApp:
                     pass
             self._render_job = self.root.after(140, self.render)
 
-    # -- 行交互：点击 / 拖动排序 ------------------------------------------
+    # -- 行交互 ----------------------------------------------------------
     def _row_press(self, event, record: TaskRow, index: int) -> None:
-        self._press = {"record": record, "index": index,
-                       "y": event.y_root, "moved": False}
+        self._press = {"record": record, "index": index, "y": event.y_root, "moved": False}
 
     def _row_motion(self, event) -> None:
         if not self._press:
@@ -1029,8 +1264,7 @@ class DailyPlanApp:
             self._press["moved"] = True
         if not self._press["moved"]:
             return
-        target = self._target_index(event.y_root)
-        self._show_indicator(target)
+        self._show_indicator(self._target_index(event.y_root))
 
     def _row_release(self, _event) -> None:
         press = self._press
@@ -1088,7 +1322,6 @@ class DailyPlanApp:
 
     # -- 编辑 -----------------------------------------------------------
     def start_edit(self, task: dict) -> None:
-        """就地编辑：双击文字或右键「编辑」都会走这里，可以反复改。"""
         if self._pending_click:
             try:
                 self.root.after_cancel(self._pending_click)
@@ -1103,7 +1336,7 @@ class DailyPlanApp:
         label = record.label
         label.update_idletasks()
         entry = tk.Entry(record.frame, font=self.f_task, bd=0, relief="flat",
-                         bg=self.t.bg, fg=self.t.fg, insertbackground=self.t.fg,
+                         bg=self.t.field, fg=self.t.fg, insertbackground=self.t.fg,
                          highlightthickness=1, highlightbackground=self.t.accent,
                          highlightcolor=self.t.accent)
         entry.insert(0, task.get("text", ""))
@@ -1220,9 +1453,6 @@ class DailyPlanApp:
         finally:
             menu.grab_release()
 
-    def _header_menu(self, event) -> None:
-        self._list_menu(event)
-
     # -- 顺延 -----------------------------------------------------------
     def _update_carry(self) -> None:
         if not hasattr(self, "carry_bar") or not self.carry_bar.winfo_exists():
@@ -1239,8 +1469,8 @@ class DailyPlanApp:
         yesterday = (datetime.date.today() - datetime.timedelta(days=1)).isoformat()
         when = "昨天" if source == yesterday else source[5:].replace("-", "/")
         self.carry_lbl.configure(text="%s还有 %d 项没完成" % (when, len(left)))
-        self.carry_bar.pack(side="top", fill="x", padx=self.px(14),
-                            pady=(self.px(8), 0), before=self.list_wrap)
+        self.carry_bar.pack(side="top", fill="x", padx=self.px(12),
+                            pady=(self.px(6), 0), before=self.list_wrap)
 
     def carry_over(self) -> None:
         _source, left = self.store.unfinished_before(self.day)
@@ -1267,8 +1497,7 @@ class DailyPlanApp:
             focused = self.root.focus_get() is self.entry
         except Exception:
             return
-        show = (not focused) and (text == "")
-        if show:
+        if (not focused) and (text == ""):
             self.hint.place(x=self.px(11), rely=0.5, anchor="w")
             self.hint.lift()
         else:
@@ -1312,8 +1541,9 @@ class DailyPlanApp:
         self.settings_frame = frame
 
         head = tk.Frame(frame, bg=t.bg)
-        head.pack(side="top", fill="x", padx=self.px(14), pady=(self.px(10), self.px(6)))
-        tk.Label(head, text="设置", bg=t.bg, fg=t.fg, font=self.f_title, anchor="w").pack(side="left")
+        head.pack(side="top", fill="x", padx=self.px(14), pady=(self.px(8), self.px(4)))
+        tk.Label(head, text="设置", bg=t.bg, fg=t.fg, font=self.f_title,
+                 anchor="w").pack(side="left")
         back = tk.Label(head, text="返回", bg=t.bg, fg=t.accent, font=self.f_btn,
                         cursor="hand2", padx=self.px(6))
         back.pack(side="right")
@@ -1324,62 +1554,72 @@ class DailyPlanApp:
         body = tk.Frame(frame, bg=t.bg)
         body.pack(side="top", fill="both", expand=True, padx=self.px(14))
 
-        # ---- 背景颜色 ----
+        # 背景颜色
         tk.Label(body, text="背景颜色", bg=t.bg, fg=t.sub, font=self.f_small,
                  anchor="w").pack(side="top", anchor="w")
         swatches = tk.Frame(body, bg=t.bg)
-        swatches.pack(side="top", anchor="w", pady=(self.px(6), self.px(4)))
+        swatches.pack(side="top", anchor="w", pady=(self.px(6), self.px(2)))
         for name, color in PRESETS:
-            self._swatch(swatches, color, name == self._preset_name(self.t.bg))
+            self._swatch(swatches, color, color == self.store.ui["bg"])
 
         custom = tk.Label(swatches, text="自定义…", bg=t.bg, fg=t.accent, font=self.f_tiny,
                           cursor="hand2", padx=self.px(6), pady=self.px(3))
         custom.pack(side="left", padx=(self.px(4), 0))
         custom.bind("<Button-1>", lambda e: self._pick_color())
 
-        # ---- 透明度 ----
+        # 背景透明度
         alpha_row = tk.Frame(body, bg=t.bg)
-        alpha_row.pack(side="top", fill="x", pady=(self.px(8), 0))
-        tk.Label(alpha_row, text="透明度", bg=t.bg, fg=t.sub, font=self.f_small,
+        alpha_row.pack(side="top", fill="x", pady=(self.px(10), 0))
+        tk.Label(alpha_row, text="背景透明度", bg=t.bg, fg=t.sub, font=self.f_small,
                  anchor="w").pack(side="left")
         self.alpha_value = tk.Label(alpha_row, text="%d%%" % round(self.store.ui["alpha"] * 100),
                                     bg=t.bg, fg=t.sub, font=self.f_small, anchor="e")
         self.alpha_value.pack(side="right")
 
         self.alpha_slider = AlphaSlider(body, t, self.px, self.store.ui["alpha"],
-                                        self._on_alpha_slider)
+                                        self._on_alpha_slider, self._on_alpha_commit)
         self.alpha_slider.pack(side="top", fill="x", pady=(0, self.px(2)))
+        tk.Label(body, text="文字始终保持清晰，只调卡片底色", bg=t.bg,
+                 fg=mix(t.bg, t.fg, 0.30), font=self.f_tiny, anchor="w").pack(side="top", anchor="w")
 
-        # ---- 置顶 ----
+        # 收起样式
+        tk.Label(body, text="收起时的样式", bg=t.bg, fg=t.sub, font=self.f_small,
+                 anchor="w").pack(side="top", anchor="w", pady=(self.px(10), self.px(4)))
+        styles = tk.Frame(body, bg=t.bg)
+        styles.pack(side="top", anchor="w")
+        for key, name in PILL_STYLES:
+            selected = key == self.pill_style
+            chip = tk.Label(styles, text=name, font=self.f_tiny, cursor="hand2",
+                            padx=self.px(10), pady=self.px(3),
+                            bg=t.accent_fill if selected else t.field,
+                            fg=t.on_accent if selected else t.sub)
+            chip.pack(side="left", padx=(0, self.px(6)))
+            chip.bind("<Button-1>", lambda e, k=key: self.set_pill_style(k))
+
+        # 置顶
         self.topmost_btn = tk.Label(body, text="窗口置顶：%s" % ("开" if self.topmost else "关"),
                                     bg=t.field, fg=t.fg, font=self.f_small, anchor="w",
                                     padx=self.px(10), pady=self.px(6), cursor="hand2")
-        self.topmost_btn.pack(side="top", fill="x", pady=(self.px(8), 0))
+        self.topmost_btn.pack(side="top", fill="x", pady=(self.px(10), 0))
         self.topmost_btn.bind("<Button-1>", lambda e: self.toggle_topmost())
 
-        # ---- 数据位置（便于排查存到哪了） ----
+        # 数据位置
         tk.Label(body, text="数据目录", bg=t.bg, fg=mix(t.bg, t.fg, 0.32),
                  font=self.f_tiny, anchor="w").pack(side="top", anchor="w",
-                                                    pady=(self.px(12), self.px(2)))
+                                                    pady=(self.px(10), self.px(1)))
         tk.Label(body, text=app_dir(), bg=t.bg, fg=mix(t.bg, t.fg, 0.32),
                  font=self.f_tiny, anchor="w", justify="left",
-                 wraplength=self.px(300)).pack(side="top", anchor="w")
+                 wraplength=self.px(290)).pack(side="top", anchor="w")
 
-        # ---- 底部 ----
+        # 底部
         foot = tk.Frame(frame, bg=t.bg)
-        foot.pack(side="bottom", fill="x", padx=self.px(14), pady=self.px(10))
+        foot.pack(side="bottom", fill="x", padx=self.px(14), pady=self.px(8))
         quit_btn = tk.Label(foot, text="退出每日计划", bg=t.bg, fg=t.danger, font=self.f_small,
                             cursor="hand2", pady=self.px(4))
         quit_btn.pack(side="left")
         quit_btn.bind("<Button-1>", lambda e: self.close())
         tk.Label(foot, text="v" + VERSION, bg=t.bg, fg=mix(t.bg, t.fg, 0.32),
                  font=self.f_tiny).pack(side="right")
-
-    def _preset_name(self, color: str) -> str:
-        for name, value in PRESETS:
-            if value.lower() == str(color).lower():
-                return name
-        return ""
 
     def _swatch(self, parent: tk.Frame, color: str, selected: bool) -> None:
         t = self.t
@@ -1397,11 +1637,15 @@ class DailyPlanApp:
         canvas.bind("<Button-1>", lambda e, c=color: self.set_bg(c))
 
     def _on_alpha_slider(self, value: float) -> None:
-        self.set_alpha(value)
+        # 拖动过程中只更新数值，松手才整体重绘（重建会打断拖动）
+        self.set_alpha(value, commit=False)
+
+    def _on_alpha_commit(self, value: float) -> None:
+        self.set_alpha(value, commit=True)
 
     def _pick_color(self) -> None:
         try:
-            _rgb, color = colorchooser.askcolor(color=self.t.bg, parent=self.root,
+            _rgb, color = colorchooser.askcolor(color=self.store.ui["bg"], parent=self.root,
                                                 title="选择背景颜色")
         except Exception:
             return
@@ -1419,7 +1663,6 @@ class DailyPlanApp:
         self.settings_frame = None
         self.alpha_value = None
         self.alpha_slider = None
-        self.alpha_scale = None
         self.topmost_btn = None
 
     # -- 滚动 -----------------------------------------------------------
@@ -1438,7 +1681,7 @@ class DailyPlanApp:
                 self.refresh()
                 self._scroll_to_end()
         finally:
-            self.root.after(20000, self._tick)
+            self.root.after(18000, self._tick)
 
     # -- 退出 -----------------------------------------------------------
     def close(self) -> None:
@@ -1454,7 +1697,6 @@ class DailyPlanApp:
 
 # --------------------------------------------------------------------------
 def probe() -> None:
-    """启动自检：`每日计划.exe --probe` 会打印环境并退出。"""
     import traceback as _tb
     info = [
         "version=%s" % VERSION,
@@ -1463,13 +1705,12 @@ def probe() -> None:
         "python=%s" % sys.version.split()[0],
         "appdata=%s" % os.environ.get("APPDATA"),
         "data=%s" % data_path(),
-        "cwd=%s" % os.getcwd(),
     ]
     for line in info:
         print(line)
         log(line)
     enable_dpi_awareness()
-    print("dpi awareness ok")
+    print("dpi ok")
     print("single_instance=%s" % claim_single_instance())
     try:
         root = tk.Tk()
@@ -1482,14 +1723,6 @@ def probe() -> None:
         print(text)
         log(text)
     print("probe done")
-    # 诊断：同一目录下不同扩展名是否都能写（排查杀软拦截）
-    for name in ("probe_a.log", "probe_b.txt", "probe_c.json", "probe_d.dat"):
-        try:
-            with open(os.path.join(app_dir(), name), "w", encoding="utf-8") as f:
-                f.write("x")
-            print("write ok  :", name)
-        except Exception as error:
-            print("write FAIL:", name, repr(error))
 
 
 def main() -> None:
@@ -1499,7 +1732,7 @@ def main() -> None:
         return
     root = tk.Tk()
     root.title(APP_NAME)
-    app = DailyPlanApp(root)
+    DailyPlanApp(root)
     log("ui built")
     root.mainloop()
     log("--- exit ---")
